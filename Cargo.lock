@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "osu-renderer-core"
-version = "23.11.2"
+version = "26.11.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -5069,7 +5069,7 @@ dependencies = [
 
 [[package]]
 name = "tfgosu-cli"
-version = "23.11.2"
+version = "26.11.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5082,7 +5082,7 @@ dependencies = [
 
 [[package]]
 name = "tfgosu-renderer"
-version = "23.11.2"
+version = "26.11.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

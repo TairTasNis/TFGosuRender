@@ -13,6 +13,7 @@ use crate::simulation::{
 use crate::skin::{
     SerialisedDrawableInfo, SkinPackage, VIRTUAL_HEIGHT, anchor_fractions,
 };
+use crate::storyboard::{StoryboardDraw, StoryboardTextures};
 use anyhow::{Result, bail};
 use glam::Vec2;
 use rosu_map::section::general::CountdownType;
@@ -1334,6 +1335,8 @@ pub struct ReplayRenderer {
     video_tint: LayerTint,
     sprite_upload: VertexUpload,
     sprites: Vec<SpriteInstance>,
+    storyboard_textures: StoryboardTextures,
+    storyboard_blends: [Vec<bool>; 2],
 }
 
 impl ReplayRenderer {
@@ -1397,6 +1400,8 @@ impl ReplayRenderer {
             video_tint,
             sprite_upload: VertexUpload::default(),
             sprites: Vec::new(),
+            storyboard_textures: StoryboardTextures::default(),
+            storyboard_blends: Default::default(),
         })
     }
 
@@ -1815,8 +1820,14 @@ impl ReplayRenderer {
         };
         let gameplay_alpha = 1.0 - end_blend;
         let effective_video_alpha = (video_alpha * gameplay_alpha).clamp(0.0, 1.0);
+        let show_storyboard = cfg.show_beatmap_video && beatmap.has_storyboard() && gameplay_alpha > 0.0;
+        let image_alpha = if show_storyboard && beatmap.storyboard.replaces_background {
+            end_blend
+        } else {
+            1.0
+        };
 
-        if effective_video_alpha < 0.999 {
+        if effective_video_alpha < 0.999 && image_alpha > 0.0 {
             bg_image_inst = Some(if let Some(bg) = self.assets.background {
                 let bg_aspect = bg.width as f32 / bg.height.max(1) as f32;
                 let scr_aspect = w / h;
@@ -1831,7 +1842,7 @@ impl ReplayRenderer {
                     origin: [0.5, 0.5],
                     rotation: 0.0,
                     uv_rect: bg.uv_rect,
-                    color: [brightness, brightness, brightness, 1.0],
+                    color: [brightness, brightness, brightness, image_alpha],
                     atlas_layer: bg.layer,
                     flags: 0,
                     extra: [0.0; 4],
@@ -1843,7 +1854,7 @@ impl ReplayRenderer {
                     origin: [0.0, 0.0],
                     rotation: 0.0,
                     uv_rect: self.assets.atlas_white_fallback(),
-                    color: [0.05, 0.06, 0.09, 1.0],
+                    color: [0.05, 0.06, 0.09, image_alpha],
                     atlas_layer: 0,
                     flags: 1,
                     extra: [0.0; 4],
@@ -2864,13 +2875,32 @@ impl ReplayRenderer {
         self.sprites.clear();
         self.sprites.extend(bg_image_inst);
         let image_end = self.sprites.len() as u32;
+        for blends in &mut self.storyboard_blends {
+            blends.clear();
+        }
+        let mut storyboard_draw = show_storyboard.then(|| StoryboardDraw {
+            gpu: &mut self.gpu,
+            textures: &mut self.storyboard_textures,
+            dir: &self.beatmap_dir,
+            time: time_ms,
+            passing: hud_state_at(&sim.hud_timeline, time_ms).health >= 0.5,
+            brightness,
+            alpha: gameplay_alpha,
+        });
+        if let Some(draw) = &mut storyboard_draw {
+            beatmap.storyboard.draw(draw, &mut self.sprites, &mut self.storyboard_blends[0], false);
+        }
+        let storyboard_end = self.sprites.len() as u32;
         self.sprites.extend(normal_bg);
         let background_end = self.sprites.len() as u32;
         self.sprites.extend(normal_fg);
         let normal_end = self.sprites.len() as u32;
         self.sprites.extend(add_fg);
         let additive_end = self.sprites.len() as u32;
-        if additive_end > 0 {
+        if let Some(draw) = &mut storyboard_draw {
+            beatmap.storyboard.draw(draw, &mut self.sprites, &mut self.storyboard_blends[1], true);
+        }
+        if !self.sprites.is_empty() {
             self.sprite_upload
                 .write(&self.gpu, bytemuck::cast_slice(&self.sprites));
         }
@@ -2966,6 +2996,13 @@ impl ReplayRenderer {
                     pass.draw(0..6, instances);
                 }
             };
+        let draw_storyboard = |pass: &mut wgpu::RenderPass<'_>, mut start: u32, blends: &[bool]| {
+            for run in blends.chunk_by(|a, b| a == b) {
+                let end = start + run.len() as u32;
+                draw_sprites(pass, start..end, run[0]);
+                start = end;
+            }
+        };
         {
             let last = slider_draws.is_empty();
             let mut pass = self.gpu.begin_main_pass(&mut encoder, true, last);
@@ -2975,10 +3012,12 @@ impl ReplayRenderer {
                 pass.set_bind_group(0, &self.video_tint.bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            draw_sprites(&mut pass, image_end..background_end, false);
+            draw_storyboard(&mut pass, image_end, &self.storyboard_blends[0]);
+            draw_sprites(&mut pass, storyboard_end..background_end, false);
             if last {
                 draw_sprites(&mut pass, background_end..normal_end, false);
                 draw_sprites(&mut pass, normal_end..additive_end, true);
+                draw_storyboard(&mut pass, additive_end, &self.storyboard_blends[1]);
             }
         }
 
@@ -3048,6 +3087,7 @@ impl ReplayRenderer {
                 pass.set_scissor_rect(0, 0, self.gpu.render_width, self.gpu.render_height);
                 draw_sprites(&mut pass, background_end..normal_end, false);
                 draw_sprites(&mut pass, normal_end..additive_end, true);
+                draw_storyboard(&mut pass, additive_end, &self.storyboard_blends[1]);
             }
             batch_start = batch_end;
         }

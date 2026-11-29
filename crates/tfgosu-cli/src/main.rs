@@ -354,10 +354,10 @@ struct RenderSettingsArgs {
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "slider_break_cross")]
     no_slider_break_cross: bool,
 
-    /// Show beatmap background video when present
+    /// Show beatmap video and storyboard animations when present
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_video")]
     video: bool,
-    /// Disable beatmap background video
+    /// Disable beatmap video and storyboard animations
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "video")]
     no_video: bool,
 
@@ -1115,6 +1115,7 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 "has_video": osu_renderer_core::beatmap::resolve_asset_path(
                     &sess.beatmap_dir, &sess.beatmap.video_file
                 ).is_some(),
+                "has_storyboard": sess.beatmap.has_storyboard(),
             },
             "stats": {
                 "pp": sess.sim.final_stats.pp,
@@ -1137,13 +1138,14 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
             sess.beatmap.artist, sess.beatmap.title, sess.beatmap.version, sess.beatmap.creator
         );
         println!(
-            "Difficulty: AR {:.2}, CS {:.2}, OD {:.2}, HP {:.2} | Star Rating: {:.2}* | Video: {}",
+            "Difficulty: AR {:.2}, CS {:.2}, OD {:.2}, HP {:.2} | Star Rating: {:.2}* | Video: {} | Storyboard: {}",
             sess.beatmap.difficulty.ar,
             sess.beatmap.difficulty.cs,
             sess.beatmap.difficulty.od,
             sess.beatmap.difficulty.hp,
             sess.sim.final_stats.star_rating,
-            if sess.beatmap.video_file.is_empty() { "No" } else { &sess.beatmap.video_file }
+            if sess.beatmap.video_file.is_empty() { "No" } else { &sess.beatmap.video_file },
+            if sess.beatmap.has_storyboard() { "Yes" } else { "No" }
         );
         println!(
             "Play: {} | {} | {:.2}% | {:.2}pp | {}x | {:.1} UR",

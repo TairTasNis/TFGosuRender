@@ -121,6 +121,7 @@ export interface BeatmapSummaryDto {
   last_object_end_ms: number;
   end_screen_start_ms: number;
   has_video: boolean;
+  has_storyboard: boolean;
   background_data_url: string | null;
 }
 

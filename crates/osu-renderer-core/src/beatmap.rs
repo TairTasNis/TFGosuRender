@@ -1,4 +1,5 @@
 use crate::replay::ParsedMods;
+use crate::storyboard::Storyboard;
 use anyhow::{Result, bail};
 use glam::Vec2;
 use rosu_map::section::events::BreakPeriod;
@@ -328,6 +329,7 @@ pub struct ProcessedBeatmap {
     pub background_file: String,
     pub video_file: String,
     pub video_offset_ms: f64,
+    pub(crate) storyboard: Storyboard,
     pub stack_leniency: f32,
     pub countdown: CountdownType,
     pub countdown_offset: i32,
@@ -512,7 +514,7 @@ fn build_kiai_intervals(effect_points: &[EffectPoint], end_time: f64) -> Vec<(f6
     intervals
 }
 
-fn parse_csv_event_fields(line: &str) -> Vec<String> {
+pub(crate) fn parse_csv_event_fields(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -620,6 +622,18 @@ impl ProcessedBeatmap {
         if let Some(dir) = path_ref.parent() {
             (parsed.video_file, parsed.video_offset_ms) =
                 prefer_available_video(dir, (parsed.video_file, parsed.video_offset_ms));
+            let name = format!("{} - {} ({}).osb", parsed.artist, parsed.title, parsed.creator);
+            let storyboard_path = resolve_asset_path(dir, &name).or_else(|| {
+                let mut files = std::fs::read_dir(dir).ok()?.flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file() && path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("osb")));
+                let path = files.next()?;
+                files.next().is_none().then_some(path)
+            });
+            if let Some(bytes) = storyboard_path.and_then(|path| std::fs::read(path).ok()) {
+                parsed.storyboard.read_events(&bytes, &parsed.background_file);
+            }
         }
         Ok(parsed)
     }
@@ -628,6 +642,9 @@ impl ProcessedBeatmap {
         let map = rosu_map::from_bytes::<rosu_map::Beatmap>(bytes)?;
         let raw_rosu_pp_map = rosu_pp::Beatmap::from_bytes(bytes)?;
         let (video_file, video_offset_ms) = parse_beatmap_video_event(bytes);
+        let mut storyboard = Storyboard::default();
+        storyboard.widescreen = map.widescreen_storyboard;
+        storyboard.read_events(bytes, &map.background_file);
 
         if map.mode != rosu_map::section::general::GameMode::Osu {
             bail!("Only osu!standard beatmaps are supported");
@@ -1043,6 +1060,7 @@ impl ProcessedBeatmap {
             background_file: map.background_file,
             video_file,
             video_offset_ms,
+            storyboard,
             stack_leniency: map.stack_leniency,
             countdown: map.countdown,
             countdown_offset: map.countdown_offset,
@@ -1058,6 +1076,10 @@ impl ProcessedBeatmap {
             last_object_end_time,
             raw_rosu_pp_map,
         })
+    }
+
+    pub fn has_storyboard(&self) -> bool {
+        !self.storyboard.is_empty()
     }
 
     pub fn is_kiai_at(&self, time: f64) -> bool {

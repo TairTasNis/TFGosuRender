@@ -557,9 +557,9 @@ export default function App() {
                         300:{session.stats.count_300} / 100:{session.stats.count_100} / 50:
                         {session.stats.count_50} / ✕:{session.stats.count_miss}
                       </span>
-                      {session.beatmap.has_video && (
+                      {(session.beatmap.has_video || session.beatmap.has_storyboard) && (
                         <span className="tag pp">
-                          {renderCfg.show_beatmap_video ? 'Видео карты: вкл' : 'Видео карты: выкл'}
+                          {renderCfg.show_beatmap_video ? 'Анимация фона: вкл' : 'Анимация фона: выкл'}
                         </span>
                       )}
                       {session.replay.mods.map((m) => (
@@ -735,7 +735,7 @@ export default function App() {
                     />
                   </label>
                   <label className="toggle-item">
-                    <span>Видео карты на фоне (если есть)</span>
+                    <span>Видео и анимация фона карты</span>
                     <input
                       type="checkbox"
                       checked={renderCfg.show_beatmap_video}

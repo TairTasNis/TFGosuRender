@@ -8,6 +8,7 @@ pub mod renderer;
 pub mod replay;
 pub mod simulation;
 pub mod skin;
+mod storyboard;
 
 #[cfg(test)]
 mod tests {

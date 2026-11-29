@@ -194,6 +194,7 @@ pub struct BeatmapSummaryDto {
     pub last_object_end_ms: f64,
     pub end_screen_start_ms: f64,
     pub has_video: bool,
+    pub has_storyboard: bool,
     pub background_data_url: Option<String>,
 }
 
@@ -473,6 +474,7 @@ fn prepare_session_blocking(
             last_object_end_ms: bm.last_object_end_time,
             end_screen_start_ms: bm.last_object_end_time + 1000.0,
             has_video,
+            has_storyboard: bm.has_storyboard(),
             background_data_url: bg_url,
         },
         stats: StatsDto::from(&sim.final_stats),

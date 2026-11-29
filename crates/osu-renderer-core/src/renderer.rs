@@ -1,9 +1,9 @@
 use crate::audio::{AudioRenderOptions, mix_replay_audio_to_wav};
-use crate::beatmap::{OsuHitObject, OsuObjectKind, ProcessedBeatmap};
-use crate::encoder::{VideoEncoderKind, VideoEncoderPipe};
+use crate::beatmap::{OsuHitObject, OsuObjectKind, ProcessedBeatmap, resolve_asset_path};
+use crate::encoder::{FrameChannelClosed, VideoEncoderKind, VideoEncoderPipe};
 use crate::gpu::{
-    AtlasRegion, GpuContext, SliderUniform, SliderVertex, SpriteInstance, aligned_bytes_per_row,
-    build_slider_mesh, extract_tight_rgba,
+    AtlasRegion, GpuContext, SliderUniform, SliderVertex, SpriteInstance, build_slider_mesh,
+    copy_tight_rgba, extract_tight_rgba,
 };
 use crate::replay::ParsedReplay;
 use crate::simulation::{
@@ -19,10 +19,11 @@ use rosu_map::section::general::CountdownType;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use wgpu::util::DeviceExt;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 fn default_true() -> bool {
     true
@@ -983,6 +984,49 @@ impl FrameStateTracker {
     }
 }
 
+fn probe_video_duration_ms(video_path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration:format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(video_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .find(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| secs * 1000.0)
+}
+
+/// Computes osu!lazer `DrawableStoryboardVideo` fade envelope (500ms fade-in at StartTime, 500ms fade-out at end).
+pub(crate) fn compute_video_alpha(
+    time_ms: f64,
+    video_offset_ms: f64,
+    video_duration_ms: Option<f64>,
+    has_video_frame: bool,
+) -> f32 {
+    if !has_video_frame || time_ms < video_offset_ms {
+        return 0.0;
+    }
+    let fade_in = ((time_ms - video_offset_ms) / 500.0).clamp(0.0, 1.0);
+    let fade_out = match video_duration_ms {
+        Some(dur) if dur > 0.0 => ((video_offset_ms + dur - time_ms) / 500.0).clamp(0.0, 1.0),
+        _ => 1.0,
+    };
+    (fade_in * fade_out) as f32
+}
+
 struct BeatmapVideoDecoder {
     child: Child,
     stdout: std::process::ChildStdout,
@@ -1005,16 +1049,16 @@ impl BeatmapVideoDecoder {
         }
         let vf = if (clock_rate - 1.0).abs() > 1e-4 {
             format!(
-                "setpts=PTS/{clock_rate:.6},fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                "setpts=(PTS-STARTPTS)/{clock_rate:.6},fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1"
             )
         } else {
             format!(
-                "fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                "setpts=PTS-STARTPTS,fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1"
             )
         };
         cmd.arg("-i")
             .arg(video_path)
-            .args(["-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .args(["-map", "0:v:0", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1046,38 +1090,13 @@ impl Drop for BeatmapVideoDecoder {
     }
 }
 
-fn resolve_beatmap_asset(beatmap_dir: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() {
-        return None;
-    }
-    let clean = rel.replace('\\', "/");
-    let direct = beatmap_dir.join(&clean);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let target_name = Path::new(&clean).file_name()?.to_string_lossy().to_ascii_lowercase();
-    if let Ok(rd) = std::fs::read_dir(beatmap_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if fname.to_ascii_lowercase() == target_name {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn decode_single_video_frame(video_path: &Path, seek_sec: f64, width: u32, height: u32) -> Option<Vec<u8>> {
-    let vf = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}");
+    let vf = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1");
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-ss", &format!("{:.3}", seek_sec.max(0.0))])
         .arg("-i")
         .arg(video_path)
-        .args(["-an", "-sn", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
     let out = cmd.output().ok()?;
     let expected = (width * height * 4) as usize;
     if out.status.success() && out.stdout.len() >= expected {
@@ -1087,12 +1106,234 @@ fn decode_single_video_frame(video_path: &Path, seek_sec: f64, width: u32, heigh
     }
 }
 
+struct PendingFrame {
+    slot: usize,
+    submission: wgpu::SubmissionIndex,
+    ready: Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+impl PendingFrame {
+    fn wait(&self, device: &wgpu::Device) -> Result<()> {
+        match self.ready.try_recv() {
+            Ok(result) => result?,
+            Err(TryRecvError::Empty) => {
+                device.poll(wgpu::Maintain::WaitForSubmissionIndex(
+                    self.submission.clone(),
+                ));
+                self.ready.recv()??;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn send(self, gpu: &GpuContext, pipe: &VideoEncoderPipe) -> Result<()> {
+        self.wait(&gpu.device)?;
+        let buffer = &gpu.staging_ring[self.slot];
+        let mut bytes = pipe.acquire_frame();
+        copy_tight_rgba(
+            &buffer.slice(..).get_mapped_range(),
+            gpu.width,
+            gpu.height,
+            &mut bytes,
+        );
+        buffer.unmap();
+        pipe.send_frame(bytes)
+    }
+}
+
+struct VisibilityWindow {
+    next_spawn: Vec<f64>,
+    last_despawn: Vec<f64>,
+}
+
+impl VisibilityWindow {
+    fn new(intervals: impl Iterator<Item = (f64, f64)>) -> Self {
+        let (mut next_spawn, mut last_despawn): (Vec<_>, Vec<_>) = intervals.unzip();
+        let mut earliest = f64::INFINITY;
+        for spawn in next_spawn.iter_mut().rev() {
+            earliest = earliest.min(*spawn);
+            *spawn = earliest;
+        }
+        let mut latest = f64::NEG_INFINITY;
+        for despawn in &mut last_despawn {
+            latest = latest.max(*despawn);
+            *despawn = latest;
+        }
+        Self {
+            next_spawn,
+            last_despawn,
+        }
+    }
+
+    fn candidates(&self, time: f64) -> Range<usize> {
+        self.last_despawn.partition_point(|&end| end < time)
+            ..self.next_spawn.partition_point(|&start| start <= time)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliderBounds {
+    x: u32,
+    y: u32,
+    right: u32,
+    bottom: u32,
+}
+
+impl SliderBounds {
+    fn from_vertices(
+        vertices: &[SliderVertex],
+        origin: Vec2,
+        scale: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = Vec2::splat(f32::NEG_INFINITY);
+        for vertex in vertices {
+            let pos = Vec2::from_array(vertex.pos);
+            min = min.min(pos);
+            max = max.max(pos);
+        }
+        // Cover the MSAA sample locations and the resolve texture's linear filter.
+        let min = (origin + min * scale).floor() - Vec2::splat(2.0);
+        let max = (origin + max * scale).ceil() + Vec2::splat(2.0);
+        let bounds = Self {
+            x: (min.x as u32).min(width),
+            y: (min.y as u32).min(height),
+            right: (max.x as u32).min(width),
+            bottom: (max.y as u32).min(height),
+        };
+        (bounds.x < bounds.right && bounds.y < bounds.bottom).then_some(bounds)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.right
+            && other.x < self.right
+            && self.y < other.bottom
+            && other.y < self.bottom
+    }
+
+    fn apply(self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_scissor_rect(self.x, self.y, self.right - self.x, self.bottom - self.y);
+    }
+}
+
+#[derive(Default)]
+struct VertexUpload {
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl VertexUpload {
+    fn write(&mut self, gpu: &GpuContext, bytes: &[u8]) {
+        let size = bytes.len() as u64;
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < size)
+        {
+            self.buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame_vertices"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        gpu.queue.write_buffer(self.buffer(), 0, bytes);
+    }
+
+    fn buffer(&self) -> &wgpu::Buffer {
+        self.buffer.as_ref().expect("vertex data was uploaded")
+    }
+}
+
+struct LayerTint {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl LayerTint {
+    fn new(gpu: &GpuContext, texture: &wgpu::TextureView) -> Self {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer_tint"),
+            size: size_of::<[f32; 4]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &gpu.blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(texture),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffer.as_entire_binding(),
+                },
+            ],
+        });
+        Self { buffer, bind_group }
+    }
+
+    fn write(&self, gpu: &GpuContext, tint: [f32; 4]) {
+        gpu.queue
+            .write_buffer(&self.buffer, 0, bytemuck::bytes_of(&tint));
+    }
+}
+
+struct SliderSlot {
+    vertices: VertexUpload,
+    static_object: Option<usize>,
+    uniform: wgpu::Buffer,
+    geometry: wgpu::BindGroup,
+    tint: LayerTint,
+}
+
+impl SliderSlot {
+    fn new(gpu: &GpuContext) -> Self {
+        let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slider_uniform"),
+            size: size_of::<SliderUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let geometry = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &gpu.slider_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        Self {
+            vertices: VertexUpload::default(),
+            static_object: None,
+            uniform,
+            geometry,
+            tint: LayerTint::new(gpu, &gpu.slider_resolve_view),
+        }
+    }
+}
+
 pub struct ReplayRenderer {
     gpu: GpuContext,
     assets: SkinGpuAssets,
     beatmap_dir: PathBuf,
     combo_colours: Vec<[u8; 4]>,
     slider_meshes: HashMap<usize, Vec<SliderVertex>>,
+    object_visibility: VisibilityWindow,
+    follow_point_visibility: VisibilityWindow,
+    first_non_spinner_idx: Option<usize>,
+    slider_slots: Vec<SliderSlot>,
+    video_tint: LayerTint,
+    sprite_upload: VertexUpload,
+    sprites: Vec<SpriteInstance>,
 }
 
 impl ReplayRenderer {
@@ -1103,14 +1344,15 @@ impl ReplayRenderer {
         cfg: &RenderConfig,
     ) -> Result<Self> {
         let mut gpu = GpuContext::new(cfg.width, cfg.height, cfg.ssaa_scale)?;
-        let bg_path = resolve_beatmap_asset(beatmap_dir, &beatmap.background_file);
+        let bg_path = resolve_asset_path(beatmap_dir, &beatmap.background_file);
         let assets = SkinGpuAssets::load(&mut gpu, skin, bg_path.as_deref());
 
-        let combo_colours = if !cfg.ignore_beatmap_combo_colours && !beatmap.custom_combo_colors.is_empty() {
-            beatmap.custom_combo_colors.clone()
-        } else {
-            skin.ini.combo_colours.clone()
-        };
+        let combo_colours =
+            if !cfg.ignore_beatmap_combo_colours && !beatmap.custom_combo_colors.is_empty() {
+                beatmap.custom_combo_colors.clone()
+            } else {
+                skin.ini.combo_colours.clone()
+            };
 
         let mut slider_meshes = HashMap::new();
         for (i, obj) in beatmap.objects.iter().enumerate() {
@@ -1128,12 +1370,33 @@ impl ReplayRenderer {
             }
         }
 
+        let video_tint = LayerTint::new(&gpu, &gpu.video_bg_view);
         Ok(Self {
             gpu,
             assets,
             beatmap_dir: beatmap_dir.to_path_buf(),
             combo_colours,
             slider_meshes,
+            object_visibility: VisibilityWindow::new(
+                beatmap
+                    .objects
+                    .iter()
+                    .map(|obj| (obj.start_time - obj.time_preempt, obj.end_time + 800.0)),
+            ),
+            follow_point_visibility: VisibilityWindow::new(
+                beatmap
+                    .follow_points
+                    .iter()
+                    .map(|fp| (fp.fade_in_time, fp.fade_out_time + 400.0)),
+            ),
+            first_non_spinner_idx: beatmap
+                .objects
+                .iter()
+                .position(|obj| !matches!(obj.kind, OsuObjectKind::Spinner(_))),
+            slider_slots: Vec::new(),
+            video_tint,
+            sprite_upload: VertexUpload::default(),
+            sprites: Vec::new(),
         })
     }
 
@@ -1169,16 +1432,18 @@ impl ReplayRenderer {
         let disjoint_trail = self.assets.cursormiddle.is_none();
         let trail_w = self.assets.cursortrail.map(|r| r.display_width()).unwrap_or(32.0) * v_scale;
 
-        let step = 1000.0 / 60.0;
-        let start = (time_ms - 600.0).max(beatmap.gameplay_start_time() - 500.0);
+        let clock_rate = replay.mods.clock_rate.max(0.05);
+        let step_real = 1000.0 / 60.0;
+        let step_map = step_real * clock_rate;
+        let start = (time_ms - 600.0 * clock_rate).max(beatmap.gameplay_start_time() - 500.0);
         let mut t = start;
         while t <= time_ms + 0.1 {
             let (c_pf, btns) = interpolate_cursor_pf(&sim.frames, t);
             let c_px = pf_origin_px + c_pf * pf_scale_px;
             let hud = hud_state_at(&sim.hud_timeline, t);
             tracker.step(
-                t,
-                step,
+                t / clock_rate,
+                step_real,
                 c_px,
                 cfg.cursor_size,
                 (btns.0 & 0b1111) != 0,
@@ -1188,22 +1453,31 @@ impl ReplayRenderer {
                 &hud,
                 skin.ini.cursor_expand,
             );
-            t += step;
+            t += step_map;
         }
 
         let end_screen_start = beatmap.last_object_end_time + 1000.0;
-        let mut has_video_frame = false;
+        let mut video_alpha = 0.0_f32;
         if cfg.show_beatmap_video && time_ms >= beatmap.video_offset_ms {
-            if let Some(vp) = resolve_beatmap_asset(&self.beatmap_dir, &beatmap.video_file) {
-                let seek_sec = (time_ms - beatmap.video_offset_ms) / 1000.0;
-                if let Some(rgba) = decode_single_video_frame(&vp, seek_sec, cfg.width, cfg.height) {
-                    self.gpu.upload_video_frame(&rgba);
-                    has_video_frame = true;
+            if let Some(vp) = resolve_asset_path(&self.beatmap_dir, &beatmap.video_file) {
+                let video_dur_ms = probe_video_duration_ms(&vp);
+                let in_range = video_dur_ms.is_none_or(|d| time_ms <= beatmap.video_offset_ms + d);
+                if in_range {
+                    let seek_sec = (time_ms - beatmap.video_offset_ms) / 1000.0;
+                    if let Some(rgba) = decode_single_video_frame(&vp, seek_sec, cfg.width, cfg.height) {
+                        self.gpu.upload_video_frame(&rgba);
+                        video_alpha = compute_video_alpha(
+                            time_ms,
+                            beatmap.video_offset_ms,
+                            video_dur_ms,
+                            true,
+                        );
+                    }
                 }
             }
         }
 
-        self.render_frame_internal(
+        let encoder = self.render_frame_internal(
             beatmap,
             replay,
             sim,
@@ -1211,51 +1485,35 @@ impl ReplayRenderer {
             cfg,
             &mut tracker,
             time_ms,
-            1000.0 / 60.0,
             end_screen_start,
-            has_video_frame,
+            video_alpha,
         );
 
-        let bpr = aligned_bytes_per_row(cfg.width);
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.gpu.main_resolve_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.gpu.staging_ring[0],
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bpr),
-                    rows_per_image: Some(cfg.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: cfg.width,
-                height: cfg.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.gpu.queue.submit(Some(encoder.finish()));
-        let slice = self.gpu.staging_ring[0].slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.gpu.device.poll(wgpu::Maintain::Wait);
-        rx.recv()??;
+        self.submit_frame(encoder, 0).wait(&self.gpu.device)?;
+        let buffer = &self.gpu.staging_ring[0];
         let data = {
-            let view = slice.get_mapped_range();
+            let view = buffer.slice(..).get_mapped_range();
             extract_tight_rgba(&view, cfg.width, cfg.height)
         };
-        self.gpu.staging_ring[0].unmap();
+        buffer.unmap();
         Ok(data)
+    }
+
+    fn submit_frame(&self, mut encoder: wgpu::CommandEncoder, slot: usize) -> PendingFrame {
+        let buffer = &self.gpu.staging_ring[slot];
+        self.gpu.copy_frame_to_buffer(&mut encoder, buffer);
+        let submission = self.gpu.queue.submit(Some(encoder.finish()));
+        let (tx, ready) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        PendingFrame {
+            slot,
+            submission,
+            ready,
+        }
     }
 
     pub fn render_to_video<F>(
@@ -1336,8 +1594,7 @@ impl ReplayRenderer {
             video_start_ms,
             total_real_ms,
             end_screen_start_ms,
-            clock_rate,
-            replay.mods.nightcore,
+            &replay.mods,
             &audio_opts,
             temp_wav.path(),
         )?;
@@ -1361,162 +1618,139 @@ impl ReplayRenderer {
             (VIRTUAL_HEIGHT * 0.5 + 8.0 * 1.6 - 192.0 * 1.6) * v_scale,
         );
         let disjoint_trail = self.assets.cursormiddle.is_none();
-        let trail_w = self.assets.cursortrail.map(|r| r.display_width()).unwrap_or(32.0) * v_scale;
+        let trail_w = self
+            .assets
+            .cursortrail
+            .map(|r| r.display_width())
+            .unwrap_or(32.0)
+            * v_scale;
 
-        let dt_map_ms = (1000.0 / cfg.fps as f64) * clock_rate;
-        let bpr = aligned_bytes_per_row(cfg.width);
-        let copy_size = wgpu::Extent3d {
-            width: cfg.width,
-            height: cfg.height,
-            depth_or_array_layers: 1,
-        };
+        let dt_real_ms = 1000.0 / cfg.fps as f64;
+        let dt_map_ms = dt_real_ms * clock_rate;
 
         let video_path_opt = if cfg.show_beatmap_video {
-            resolve_beatmap_asset(beatmap_dir, &beatmap.video_file)
+            resolve_asset_path(beatmap_dir, &beatmap.video_file)
         } else {
             None
         };
+        let video_duration_ms = video_path_opt.as_deref().and_then(probe_video_duration_ms);
         let mut video_decoder: Option<BeatmapVideoDecoder> = None;
         let mut video_exhausted = false;
 
-        let mut in_flight: VecDeque<(usize, std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>)> =
-            VecDeque::with_capacity(3);
-
-        for frame_idx in 0..total_frames {
-            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                while let Some((done_slot, rx)) = in_flight.pop_front() {
-                    self.gpu.device.poll(wgpu::Maintain::Wait);
-                    let _ = rx.recv();
-                    self.gpu.staging_ring[done_slot].unmap();
+        let ring_size = self.gpu.staging_ring.len();
+        let mut in_flight = VecDeque::<PendingFrame>::with_capacity(ring_size);
+        let render_result = (|| -> Result<()> {
+            for frame_idx in 0..total_frames {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    bail!("Рендер отменён пользователем");
                 }
-                pipe.abort();
-                bail!("Рендер отменён пользователем");
-            }
 
-            let time_ms = video_start_ms + (frame_idx as f64) * dt_map_ms;
-            let mut has_video_frame = false;
-            if let Some(ref vp) = video_path_opt {
-                if !video_exhausted && time_ms >= beatmap.video_offset_ms {
-                    if video_decoder.is_none() {
-                        let seek_sec = ((time_ms - beatmap.video_offset_ms) / 1000.0).max(0.0);
-                        match BeatmapVideoDecoder::spawn(vp, seek_sec, cfg.width, cfg.height, cfg.fps, clock_rate) {
-                            Ok(dec) => video_decoder = Some(dec),
-                            Err(_) => video_exhausted = true,
+                let time_ms = video_start_ms + (frame_idx as f64) * dt_map_ms;
+                let mut has_video_frame = false;
+                if let Some(ref vp) = video_path_opt {
+                    let past_end =
+                        video_duration_ms.is_some_and(|d| time_ms > beatmap.video_offset_ms + d);
+                    if !video_exhausted && !past_end && time_ms >= beatmap.video_offset_ms {
+                        if video_decoder.is_none() {
+                            let seek_sec = ((time_ms - beatmap.video_offset_ms) / 1000.0).max(0.0);
+                            match BeatmapVideoDecoder::spawn(
+                                vp, seek_sec, cfg.width, cfg.height, cfg.fps, clock_rate,
+                            ) {
+                                Ok(dec) => video_decoder = Some(dec),
+                                Err(_) => video_exhausted = true,
+                            }
+                        }
+                        if let Some(ref mut dec) = video_decoder {
+                            if let Some(rgba) = dec.read_next_frame() {
+                                self.gpu.upload_video_frame(rgba);
+                                has_video_frame = true;
+                            } else {
+                                video_exhausted = true;
+                                video_decoder = None;
+                            }
                         }
                     }
-                    if let Some(ref mut dec) = video_decoder {
-                        if let Some(rgba) = dec.read_next_frame() {
-                            self.gpu.upload_video_frame(rgba);
-                            has_video_frame = true;
+                }
+                let video_alpha = compute_video_alpha(
+                    time_ms,
+                    beatmap.video_offset_ms,
+                    video_duration_ms,
+                    has_video_frame,
+                );
+
+                let real_time_ms = time_ms / clock_rate.max(0.05);
+                let (c_pf, btns) = interpolate_cursor_pf(&sim.frames, time_ms);
+                let c_px = pf_origin_px + c_pf * pf_scale_px;
+                let hud = hud_state_at(&sim.hud_timeline, time_ms);
+                tracker.step(
+                    real_time_ms,
+                    dt_real_ms,
+                    c_px,
+                    cfg.cursor_size,
+                    (btns.0 & 0b1111) != 0,
+                    btns.smoke_pressed(),
+                    disjoint_trail,
+                    trail_w,
+                    &hud,
+                    skin.ini.cursor_expand,
+                );
+
+                let encoder = self.render_frame_internal(
+                    beatmap,
+                    replay,
+                    sim,
+                    skin,
+                    cfg,
+                    &mut tracker,
+                    time_ms,
+                    end_screen_start_ms,
+                    video_alpha,
+                );
+
+                let slot = (frame_idx as usize) % ring_size;
+                in_flight.push_back(self.submit_frame(encoder, slot));
+                if in_flight.len() == ring_size {
+                    in_flight.pop_front().unwrap().send(&self.gpu, &pipe)?;
+                }
+
+                if frame_idx % 30 == 0 || frame_idx + 1 == total_frames {
+                    let elapsed = start_t.elapsed().as_secs_f64();
+                    let fps = (frame_idx + 1) as f64 / elapsed.max(0.001);
+                    let eta = ((total_frames - frame_idx - 1) as f64) / fps.max(0.1);
+                    on_progress(RenderProgress {
+                        phase: if time_ms >= end_screen_start_ms {
+                            "Рендер End Screen...".to_string()
                         } else {
-                            video_exhausted = true;
-                            video_decoder = None;
-                        }
-                    }
+                            "Рендер видео (GPU)...".to_string()
+                        },
+                        current_frame: frame_idx + 1,
+                        total_frames,
+                        percent: ((frame_idx + 1) as f64 / total_frames as f64) * 100.0,
+                        fps,
+                        elapsed_secs: elapsed,
+                        eta_secs: eta,
+                        adapter_name: self.gpu.adapter_name.clone(),
+                    });
                 }
             }
 
-            let (c_pf, btns) = interpolate_cursor_pf(&sim.frames, time_ms);
-            let c_px = pf_origin_px + c_pf * pf_scale_px;
-            let hud = hud_state_at(&sim.hud_timeline, time_ms);
-            tracker.step(
-                time_ms,
-                dt_map_ms,
-                c_px,
-                cfg.cursor_size,
-                (btns.0 & 0b1111) != 0,
-                btns.smoke_pressed(),
-                disjoint_trail,
-                trail_w,
-                &hud,
-                skin.ini.cursor_expand,
-            );
-
-            self.render_frame_internal(
-                beatmap,
-                replay,
-                sim,
-                skin,
-                cfg,
-                &mut tracker,
-                time_ms,
-                dt_map_ms,
-                end_screen_start_ms,
-                has_video_frame,
-            );
-
-            let slot = (frame_idx as usize) % 3;
-            if in_flight.len() >= 2 {
-                let (done_slot, rx) = in_flight.pop_front().unwrap();
-                self.gpu.device.poll(wgpu::Maintain::Wait);
-                rx.recv()??;
-                let view = self.gpu.staging_ring[done_slot].slice(..).get_mapped_range();
-                let bytes = extract_tight_rgba(&view, cfg.width, cfg.height);
-                drop(view);
-                self.gpu.staging_ring[done_slot].unmap();
-                pipe.send_frame(bytes)?;
+            while let Some(frame) = in_flight.pop_front() {
+                frame.send(&self.gpu, &pipe)?;
             }
-
-            let mut encoder = self
-                .gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.gpu.main_resolve_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.gpu.staging_ring[slot],
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(bpr),
-                        rows_per_image: Some(cfg.height),
-                    },
-                },
-                copy_size,
-            );
-            self.gpu.queue.submit(Some(encoder.finish()));
-
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.gpu.staging_ring[slot]
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
-                });
-            in_flight.push_back((slot, rx));
-
-            if frame_idx % 30 == 0 || frame_idx + 1 == total_frames {
-                let elapsed = start_t.elapsed().as_secs_f64();
-                let fps = (frame_idx + 1) as f64 / elapsed.max(0.001);
-                let eta = ((total_frames - frame_idx - 1) as f64) / fps.max(0.1);
-                on_progress(RenderProgress {
-                    phase: if time_ms >= end_screen_start_ms {
-                        "Рендер End Screen...".to_string()
-                    } else {
-                        "Рендер видео (GPU)...".to_string()
-                    },
-                    current_frame: frame_idx + 1,
-                    total_frames,
-                    percent: ((frame_idx + 1) as f64 / total_frames as f64) * 100.0,
-                    fps,
-                    elapsed_secs: elapsed,
-                    eta_secs: eta,
-                    adapter_name: self.gpu.adapter_name.clone(),
-                });
+            Ok(())
+        })();
+        if let Err(error) = render_result {
+            for frame in in_flight {
+                if frame.wait(&self.gpu.device).is_ok() {
+                    self.gpu.staging_ring[frame.slot].unmap();
+                }
             }
-        }
-
-        while let Some((done_slot, rx)) = in_flight.pop_front() {
-            self.gpu.device.poll(wgpu::Maintain::Wait);
-            rx.recv()??;
-            let view = self.gpu.staging_ring[done_slot].slice(..).get_mapped_range();
-            let bytes = extract_tight_rgba(&view, cfg.width, cfg.height);
-            drop(view);
-            self.gpu.staging_ring[done_slot].unmap();
-            pipe.send_frame(bytes)?;
+            return if error.is::<FrameChannelClosed>() {
+                pipe.finish().and(Err(error))
+            } else {
+                pipe.abort();
+                Err(error)
+            };
         }
 
         on_progress(RenderProgress {
@@ -1544,10 +1778,9 @@ impl ReplayRenderer {
         cfg: &RenderConfig,
         tracker: &mut FrameStateTracker,
         time_ms: f64,
-        _dt_ms: f64,
         end_screen_start_ms: f64,
-        has_video_frame: bool,
-    ) {
+        video_alpha: f32,
+    ) -> wgpu::CommandEncoder {
         let w = self.gpu.render_width as f32;
         let h = self.gpu.render_height as f32;
         let v_scale = h / VIRTUAL_HEIGHT;
@@ -1559,9 +1792,14 @@ impl ReplayRenderer {
             (VIRTUAL_HEIGHT * 0.5 + 8.0 * pf_scale_virtual - 192.0 * pf_scale_virtual) * v_scale,
         );
 
+        let mut bg_image_inst: Option<SpriteInstance> = None;
         let mut normal_bg: Vec<SpriteInstance> = Vec::with_capacity(256);
         let mut normal_fg: Vec<SpriteInstance> = Vec::with_capacity(512);
         let mut add_fg: Vec<SpriteInstance> = Vec::with_capacity(256);
+
+        let clock_rate = replay.mods.clock_rate.max(0.05);
+        let real_time_ms = time_ms / clock_rate;
+        let end_elapsed_real = (time_ms - end_screen_start_ms) / clock_rate;
 
         // 1. Background image with dim (smoothly brightens during breaks over ~1s & on end screen)
         let brightness = compute_background_brightness(
@@ -1570,48 +1808,49 @@ impl ReplayRenderer {
             end_screen_start_ms,
             cfg.background_dim,
         );
-        let end_blend = if time_ms >= end_screen_start_ms {
-            ((time_ms - end_screen_start_ms) / 350.0).clamp(0.0, 1.0) as f32
+        let end_blend = if end_elapsed_real >= 0.0 {
+            (end_elapsed_real / 350.0).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
+        let gameplay_alpha = 1.0 - end_blend;
+        let effective_video_alpha = (video_alpha * gameplay_alpha).clamp(0.0, 1.0);
 
-        if has_video_frame {
-            // Beatmap video rendered directly via video_bg_tex + blit_pipeline in bg_pass
-        } else if let Some(bg) = self.assets.background {
-            let bg_aspect = bg.width as f32 / bg.height.max(1) as f32;
-            let scr_aspect = w / h;
-            let (dw, dh) = if bg_aspect > scr_aspect {
-                (h * bg_aspect, h)
+        if effective_video_alpha < 0.999 {
+            bg_image_inst = Some(if let Some(bg) = self.assets.background {
+                let bg_aspect = bg.width as f32 / bg.height.max(1) as f32;
+                let scr_aspect = w / h;
+                let (dw, dh) = if bg_aspect > scr_aspect {
+                    (h * bg_aspect, h)
+                } else {
+                    (w, w / bg_aspect)
+                };
+                SpriteInstance {
+                    pos: [w * 0.5, h * 0.5],
+                    size: [dw, dh],
+                    origin: [0.5, 0.5],
+                    rotation: 0.0,
+                    uv_rect: bg.uv_rect,
+                    color: [brightness, brightness, brightness, 1.0],
+                    atlas_layer: bg.layer,
+                    flags: 0,
+                    extra: [0.0; 4],
+                }
             } else {
-                (w, w / bg_aspect)
-            };
-            normal_bg.push(SpriteInstance {
-                pos: [w * 0.5, h * 0.5],
-                size: [dw, dh],
-                origin: [0.5, 0.5],
-                rotation: 0.0,
-                uv_rect: bg.uv_rect,
-                color: [brightness, brightness, brightness, 1.0],
-                atlas_layer: bg.layer,
-                flags: 0,
-                extra: [0.0; 4],
-            });
-        } else {
-            normal_bg.push(SpriteInstance {
-                pos: [0.0, 0.0],
-                size: [w, h],
-                origin: [0.0, 0.0],
-                rotation: 0.0,
-                uv_rect: self.assets.atlas_white_fallback(),
-                color: [0.05, 0.06, 0.09, 1.0],
-                atlas_layer: 0,
-                flags: 1,
-                extra: [0.0; 4],
+                SpriteInstance {
+                    pos: [0.0, 0.0],
+                    size: [w, h],
+                    origin: [0.0, 0.0],
+                    rotation: 0.0,
+                    uv_rect: self.assets.atlas_white_fallback(),
+                    color: [0.05, 0.06, 0.09, 1.0],
+                    atlas_layer: 0,
+                    flags: 1,
+                    extra: [0.0; 4],
+                }
             });
         }
 
-        let gameplay_alpha = 1.0 - end_blend;
         let is_kiai = beatmap.is_kiai_at(time_ms);
 
         // 2. Collect visible objects in reverse start_time order (osu! draw order: oldest on top!)
@@ -1629,7 +1868,8 @@ impl ReplayRenderer {
 
         if gameplay_alpha > 0.005 {
             // Follow points
-            for fp in &beatmap.follow_points {
+            for idx in self.follow_point_visibility.candidates(time_ms) {
+                let fp = &beatmap.follow_points[idx];
                 if time_ms >= fp.fade_in_time && time_ms <= fp.fade_out_time + 400.0 {
                     if let Some(ref anim) = self.assets.followpoint {
                         let t_in = ((time_ms - fp.fade_in_time) / 400.0).clamp(0.0, 1.0) as f32;
@@ -1662,32 +1902,35 @@ impl ReplayRenderer {
                 }
             }
 
-            // First-object flag for HD (hidden doesn't hide approach circle on first non-spinner object? Actually in osu!lazer HD hides approach circles for all objects, and fades the first object slightly more gently; Wait: OsuModHidden.cs hides ApproachCircle for ALL circles except IncreaseVisibility=true (first object fades out CirclePiece only, keeping ApproachCircle visible!). Let's match that!)
-            let first_non_spinner_idx = beatmap
-                .objects
-                .iter()
-                .position(|o| !matches!(o.kind, OsuObjectKind::Spinner(_)));
-
-            for (idx, obj) in beatmap.objects.iter().enumerate().rev() {
+            // First-object flag for HD (OsuModHidden.IsFirstAdjustableObject skips Spinners)
+            let hd_fades_objects =
+                replay.mods.hidden && !replay.mods.hidden_only_fade_approach_circles;
+            for idx in self.object_visibility.candidates(time_ms).rev() {
+                let obj = &beatmap.objects[idx];
                 let spawn_t = obj.start_time - obj.time_preempt;
                 let despawn_t = obj.end_time + 800.0;
                 if time_ms < spawn_t || time_ms > despawn_t {
                     continue;
                 }
 
-                let is_first_hd = replay.mods.hidden && Some(idx) == first_non_spinner_idx;
+                let is_first_hd = replay.mods.hidden && Some(idx) == self.first_non_spinner_idx;
                 let combo_col = rgba_to_f32(self.combo_colour(obj.combo_index_with_offsets), 1.0);
 
                 match &obj.kind {
                     OsuObjectKind::Spinner(spn) => {
                         if let ObjectOutcome::Spinner(ref so) = sim.object_outcomes[idx] {
                             let fade_in_start = obj.start_time - obj.time_fade_in;
+                            let out_dur = if hd_fades_objects {
+                                (obj.time_preempt * 0.3).max(1.0)
+                            } else {
+                                240.0
+                            };
                             let mut sp_alpha = if time_ms < fade_in_start {
                                 0.0
                             } else if time_ms < obj.start_time {
                                 ((time_ms - fade_in_start) / obj.time_fade_in.max(1.0)).clamp(0.0, 1.0) as f32
                             } else if time_ms > obj.end_time {
-                                (1.0 - (time_ms - obj.end_time) / 240.0).clamp(0.0, 1.0) as f32
+                                (1.0 - (time_ms - obj.end_time) / out_dur).clamp(0.0, 1.0) as f32
                             } else {
                                 1.0
                             };
@@ -1715,7 +1958,7 @@ impl ReplayRenderer {
                             let hit_t = co.hit_time;
 
                             let mut alpha = ((time_ms - spawn_t) / obj.time_fade_in.max(1.0)).clamp(0.0, 1.0) as f32;
-                            if replay.mods.hidden {
+                            if hd_fades_objects {
                                 let hd_start = spawn_t + obj.time_fade_in;
                                 let hd_dur = obj.time_preempt * 0.3;
                                 if time_ms > hd_start {
@@ -1796,12 +2039,18 @@ impl ReplayRenderer {
                     }
                     OsuObjectKind::Slider(sl) => {
                         if let ObjectOutcome::Slider(ref so) = sim.object_outcomes[idx] {
+                            let head_fade_in = sl.head_time_fade_in.max(1.0);
+                            let head_hd_start = spawn_t + head_fade_in;
+                            let head_hd_dur = (obj.time_preempt * 0.3).max(1.0);
+
+                            // Slider body retains Slider.TimeFadeIn and fades out with Easing.Out under HD
                             let mut body_alpha = ((time_ms - spawn_t) / obj.time_fade_in.max(1.0)).clamp(0.0, 1.0) as f32;
-                            if replay.mods.hidden {
+                            if hd_fades_objects {
                                 let hd_start = spawn_t + obj.time_fade_in;
                                 let hd_dur = (obj.end_time - hd_start).max(1.0);
                                 if time_ms > hd_start {
-                                    body_alpha *= (1.0 - (time_ms - hd_start) / hd_dur).clamp(0.0, 1.0) as f32;
+                                    let hp = ((time_ms - hd_start) / hd_dur).clamp(0.0, 1.0) as f32;
+                                    body_alpha *= 1.0 - ease_out_quad(hp);
                                 }
                             }
                             if time_ms >= obj.end_time {
@@ -1843,7 +2092,7 @@ impl ReplayRenderer {
                                 });
                             }
 
-                            // Slider ticks
+                            // Slider ticks (ANIM_DURATION = 150ms fade, ANIM_DURATION*4 = 600ms scale)
                             for (ti, tk) in sl.ticks.iter().enumerate() {
                                 let tk_spawn = tk.start_time - tk.time_preempt;
                                 let (hit_t, was_hit) = so.tick_hits.get(ti).copied().unwrap_or((tk.start_time, false));
@@ -1852,9 +2101,10 @@ impl ReplayRenderer {
                                     if let Some(ref seq) = self.assets.sliderscorepoint {
                                         let reg = seq.frame_at(time_ms - tk_spawn, false);
                                         let in_a = ((time_ms - tk_spawn) / 150.0).clamp(0.0, 1.0) as f32;
-                                        let mut sc = (0.5 + 0.5 * ease_out_elastic_half(in_a)) * obj.scale;
+                                        let scale_t = ((time_ms - tk_spawn) / 600.0).clamp(0.0, 1.0) as f32;
+                                        let mut sc = (0.5 + 0.5 * ease_out_elastic_half(scale_t)) * obj.scale;
                                         let mut a = in_a * gameplay_alpha;
-                                        if replay.mods.hidden {
+                                        if hd_fades_objects {
                                             let hd_d = (tk.time_preempt - 150.0).min(1000.0).max(1.0);
                                             if time_ms > tk.start_time - hd_d {
                                                 a *= (1.0 - (time_ms - (tk.start_time - hd_d)) / hd_d).clamp(0.0, 1.0) as f32;
@@ -1888,12 +2138,15 @@ impl ReplayRenderer {
                                 }
                             }
 
-                            // Slider end circle (skin-provided sliderendcircle)
+                            // Slider end circle (skin-provided sliderendcircle) - uses HeadCircle fade params under HD
                             if let Some(end_c) = self.assets.sliderendcircle {
                                 let end_delay = if cfg.snaking_sliders { obj.time_preempt / 3.0 } else { 0.0 };
                                 let end_fade_start = spawn_t + end_delay;
                                 if time_ms >= end_fade_start && time_ms <= obj.end_time + 150.0 {
-                                    let mut ea = ((time_ms - end_fade_start) / obj.time_fade_in.max(1.0)).clamp(0.0, 1.0) as f32;
+                                    let mut ea = ((time_ms - end_fade_start) / head_fade_in).clamp(0.0, 1.0) as f32;
+                                    if hd_fades_objects && time_ms > head_hd_start {
+                                        ea *= (1.0 - (time_ms - head_hd_start) / head_hd_dur).clamp(0.0, 1.0) as f32;
+                                    }
                                     if time_ms >= obj.end_time {
                                         ea *= (1.0 - (time_ms - obj.end_time) / 100.0).clamp(0.0, 1.0) as f32;
                                     }
@@ -1929,16 +2182,68 @@ impl ReplayRenderer {
                                 }
                             }
 
-                            // Reverse arrows
-                            if let Some(rev_reg) = self.assets.reversearrow {
-                                for (ri, rp) in sl.repeats.iter().enumerate() {
-                                    let appear_t = if ri == 0 {
-                                        spawn_t + if cfg.snaking_sliders { obj.time_preempt / 3.0 } else { 0.0 }
+                            // Slider repeats: CirclePiece (sliderendcircle, fades under HD) + ReverseArrow (unaffected by HD)
+                            for (ri, rp) in sl.repeats.iter().enumerate() {
+                                if hd_fades_objects && time_ms >= rp.start_time {
+                                    continue;
+                                }
+                                let appear_t = if ri == 0 {
+                                    spawn_t + if cfg.snaking_sliders { obj.time_preempt / 3.0 } else { 0.0 }
+                                } else {
+                                    obj.start_time + (ri as f64 - 1.0) * sl.span_duration
+                                };
+                                let anim_dur = sl.span_duration.min(300.0);
+                                if time_ms >= appear_t && time_ms <= rp.start_time + anim_dur {
+                                    let is_end = rp.repeat_index % 2 == 0;
+                                    let p_cur = if is_end {
+                                        sl.position_at_progress(snake_end)
                                     } else {
-                                        obj.start_time + (ri as f64 - 1.0) * sl.span_duration
+                                        rp.pos
                                     };
-                                    let anim_dur = sl.span_duration.min(300.0);
-                                    if time_ms >= appear_t && time_ms <= rp.start_time + anim_dur {
+                                    let p_pos = (pf_origin_px + (obj.stacked_pos() + p_cur) * pf_scale_px).to_array();
+
+                                    // CirclePiece under repeat (matches DrawableSliderRepeat.CirclePiece + HD)
+                                    if let Some(end_c) = self.assets.sliderendcircle {
+                                        let mut cp_a = ((time_ms - appear_t) / head_fade_in).clamp(0.0, 1.0) as f32;
+                                        if hd_fades_objects && time_ms > head_hd_start {
+                                            cp_a *= (1.0 - (time_ms - head_hd_start) / head_hd_dur).clamp(0.0, 1.0) as f32;
+                                        }
+                                        if time_ms >= rp.start_time {
+                                            let p = ((time_ms - rp.start_time) / anim_dur.max(1.0)).clamp(0.0, 1.0) as f32;
+                                            cp_a *= 1.0 - ease_out_quad(p);
+                                        }
+                                        cp_a *= gameplay_alpha;
+                                        if cp_a > 0.005 {
+                                            let sc = obj.scale * pf_scale_px;
+                                            normal_fg.push(SpriteInstance {
+                                                pos: p_pos,
+                                                size: [end_c.display_width() * sc, end_c.display_height() * sc],
+                                                origin: [0.5, 0.5],
+                                                rotation: 0.0,
+                                                uv_rect: end_c.uv_rect,
+                                                color: [combo_col[0], combo_col[1], combo_col[2], cp_a],
+                                                atlas_layer: end_c.layer,
+                                                flags: 0,
+                                                extra: [0.0; 4],
+                                            });
+                                            if let Some(end_ov) = self.assets.sliderendcircle_overlay {
+                                                normal_fg.push(SpriteInstance {
+                                                    pos: p_pos,
+                                                    size: [end_ov.display_width() * sc, end_ov.display_height() * sc],
+                                                    origin: [0.5, 0.5],
+                                                    rotation: 0.0,
+                                                    uv_rect: end_ov.uv_rect,
+                                                    color: [1.0, 1.0, 1.0, cp_a],
+                                                    atlas_layer: end_ov.layer,
+                                                    flags: 0,
+                                                    extra: [0.0; 4],
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    // Reverse arrow (unaffected by Hidden fade-out)
+                                    if let Some(rev_reg) = self.assets.reversearrow {
                                         let mut ra = ((time_ms - appear_t) / 150.0).clamp(0.0, 1.0) as f32;
                                         let mut sc = obj.scale;
                                         let mut rot_add = 0.0_f32;
@@ -1957,12 +2262,6 @@ impl ReplayRenderer {
                                         }
                                         ra *= gameplay_alpha;
                                         if ra > 0.005 {
-                                            let is_end = rp.repeat_index % 2 == 0;
-                                            let p_cur = if is_end {
-                                                sl.position_at_progress(snake_end)
-                                            } else {
-                                                rp.pos
-                                            };
                                             let p_next = if is_end {
                                                 sl.position_at_progress((snake_end - 0.02).max(0.0))
                                             } else {
@@ -1971,7 +2270,7 @@ impl ReplayRenderer {
                                             let dir = p_next - p_cur;
                                             let base_ang = dir.y.atan2(dir.x);
                                             normal_fg.push(SpriteInstance {
-                                                pos: (pf_origin_px + (obj.stacked_pos() + p_cur) * pf_scale_px).to_array(),
+                                                pos: p_pos,
                                                 size: [
                                                     rev_reg.display_width() * sc * pf_scale_px,
                                                     rev_reg.display_height() * sc * pf_scale_px,
@@ -1989,17 +2288,13 @@ impl ReplayRenderer {
                                 }
                             }
 
-                            // Slider Head Circle
+                            // Slider Head Circle (uses head_time_fade_in = 0.4 * preempt under HD)
                             {
                                 let hit_t = so.head_hit_time;
                                 let is_hit = so.head_kind.is_hit();
-                                let mut ha = ((time_ms - spawn_t) / obj.time_fade_in.max(1.0)).clamp(0.0, 1.0) as f32;
-                                if replay.mods.hidden {
-                                    let hd_start = spawn_t + obj.time_fade_in;
-                                    let hd_dur = obj.time_preempt * 0.3;
-                                    if time_ms > hd_start {
-                                        ha *= (1.0 - (time_ms - hd_start) / hd_dur.max(1.0)).clamp(0.0, 1.0) as f32;
-                                    }
+                                let mut ha = ((time_ms - spawn_t) / head_fade_in).clamp(0.0, 1.0) as f32;
+                                if hd_fades_objects && time_ms > head_hd_start {
+                                    ha *= (1.0 - (time_ms - head_hd_start) / head_hd_dur).clamp(0.0, 1.0) as f32;
                                 }
                                 let mut piece_sc = obj.scale;
                                 let mut num_a = ha;
@@ -2047,7 +2342,7 @@ impl ReplayRenderer {
                             if (!replay.mods.hidden || is_first_hd) && time_ms < so.head_hit_time {
                                 if let Some(ac_reg) = self.assets.approachcircle {
                                     let prog = ((time_ms - spawn_t) / obj.time_preempt.max(1.0)).clamp(0.0, 1.0) as f32;
-                                    let fade_dur = (obj.time_fade_in * 2.0).min(obj.time_preempt);
+                                    let fade_dur = (head_fade_in * 2.0).min(obj.time_preempt);
                                     let mut ac_a = (((time_ms - spawn_t) / fade_dur.max(1.0)).clamp(0.0, 1.0) as f32) * 0.9;
                                     if time_ms > obj.start_time {
                                         ac_a *= (1.0 - (time_ms - obj.start_time) / 50.0).clamp(0.0, 1.0) as f32;
@@ -2220,10 +2515,11 @@ impl ReplayRenderer {
             }
 
             // 3. Judgements & Hit Lighting & Particles
-            for (ji, jev) in sim.judgement_events.iter().enumerate() {
-                if time_ms < jev.time || time_ms > jev.time + 1400.0 {
-                    continue;
-                }
+            let events = &sim.judgement_events;
+            let first_event = events.partition_point(|event| event.time + 1400.0 < time_ms);
+            let last_event = events.partition_point(|event| event.time <= time_ms);
+            for ji in first_event..last_event {
+                let jev = &events[ji];
                 let dt = time_ms - jev.time;
                 let pos_px = pf_origin_px + jev.pos * pf_scale_px;
                 let combo_col = rgba_to_f32(self.combo_colour(jev.combo_index), 1.0);
@@ -2393,6 +2689,8 @@ impl ReplayRenderer {
                 tracker,
                 &hud_now,
                 time_ms,
+                real_time_ms,
+                clock_rate,
                 v_w,
                 v_scale,
                 gameplay_alpha,
@@ -2409,7 +2707,7 @@ impl ReplayRenderer {
                 sim,
                 skin,
                 cfg,
-                time_ms - end_screen_start_ms,
+                end_elapsed_real,
                 v_w,
                 v_scale,
                 end_blend,
@@ -2426,7 +2724,7 @@ impl ReplayRenderer {
             // Cursor smoke
             if let Some(sm_reg) = self.assets.cursor_smoke {
                 for sm in &tracker.smoke_parts {
-                    let age = (time_ms - sm.spawn_time_ms) as f32;
+                    let age = (real_time_ms - sm.spawn_time_ms) as f32;
                     let a = (1.0 - age / 4000.0).clamp(0.0, 1.0) * 0.55 * gameplay_alpha;
                     if a > 0.005 {
                         let s = cfg.cursor_size * v_scale;
@@ -2449,7 +2747,7 @@ impl ReplayRenderer {
             if let Some(tr_reg) = self.assets.cursortrail {
                 let trail_life = if disjoint_trail { 150.0 } else { 500.0 };
                 let tr_rot = if skin.ini.cursor_trail_rotate {
-                    (time_ms / 10000.0 * std::f64::consts::TAU) as f32
+                    (real_time_ms / 10000.0 * std::f64::consts::TAU) as f32
                 } else {
                     0.0
                 };
@@ -2461,7 +2759,7 @@ impl ReplayRenderer {
                 let target = if disjoint_trail { &mut normal_fg } else { &mut add_fg };
                 let tr_scale = cfg.cursor_size * v_scale;
                 for tp in &tracker.trail_parts {
-                    let age = time_ms - tp.spawn_time_ms;
+                    let age = real_time_ms - tp.spawn_time_ms;
                     let a = (1.0 - (age / trail_life)).clamp(0.0, 1.0) as f32 * gameplay_alpha;
                     if a > 0.005 {
                         target.push(SpriteInstance {
@@ -2481,7 +2779,10 @@ impl ReplayRenderer {
 
             // Cursor ripples
             if let Some(rip) = self.assets.cursor_ripple {
-                for &(rt, rp) in &sim.cursor_ripple_times {
+                let ripples = &sim.cursor_ripple_times;
+                let first = ripples.partition_point(|&(time, _)| time + 400.0 < time_ms);
+                let last = ripples.partition_point(|&(time, _)| time <= time_ms);
+                for &(rt, rp) in &ripples[first..last] {
                     if time_ms >= rt && time_ms <= rt + 400.0 {
                         let p = ((time_ms - rt) / 400.0) as f32;
                         let r_px = pf_origin_px + rp * pf_scale_px;
@@ -2504,7 +2805,7 @@ impl ReplayRenderer {
             // Cursor & cursormiddle
             let c_origin = if skin.ini.cursor_centre { [0.5, 0.5] } else { [0.0, 0.0] };
             let c_rot = if skin.ini.cursor_rotate {
-                (time_ms / 10000.0 * std::f64::consts::TAU) as f32
+                (real_time_ms / 10000.0 * std::f64::consts::TAU) as f32
             } else {
                 0.0
             };
@@ -2560,171 +2861,150 @@ impl ReplayRenderer {
             }
         }
 
-        // === Execute GPU Render Passes ===
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-
-        // Pass 1: Background / Video + FollowPoints onto main_msaa
-        {
-            let video_tint_buf = if has_video_frame {
-                Some(self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::bytes_of(&[brightness, brightness, brightness, 1.0_f32]),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                }))
-            } else {
-                None
-            };
-            let video_bg_bind = video_tint_buf.as_ref().map(|buf| {
-                self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.gpu.blit_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&self.gpu.video_bg_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.gpu.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: buf.as_entire_binding(),
-                        },
-                    ],
-                })
-            });
-
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bg_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.gpu.main_msaa,
-                    resolve_target: if sliders_to_draw.is_empty() && normal_fg.is_empty() && add_fg.is_empty() {
-                        Some(self.gpu.scene_resolve_view())
-                    } else {
-                        None
-                    },
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if let Some(ref vbg) = video_bg_bind {
-                pass.set_pipeline(&self.gpu.blit_pipeline);
-                pass.set_bind_group(0, vbg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            if !normal_bg.is_empty() {
-                let ibuf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::cast_slice(&normal_bg),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                pass.set_pipeline(&self.gpu.normal_pipeline);
-                pass.set_bind_group(0, &self.gpu.sprite_bind_group, &[]);
-                pass.set_vertex_buffer(0, ibuf.slice(..));
-                pass.draw(0..6, 0..normal_bg.len() as u32);
-            }
+        self.sprites.clear();
+        self.sprites.extend(bg_image_inst);
+        let image_end = self.sprites.len() as u32;
+        self.sprites.extend(normal_bg);
+        let background_end = self.sprites.len() as u32;
+        self.sprites.extend(normal_fg);
+        let normal_end = self.sprites.len() as u32;
+        self.sprites.extend(add_fg);
+        let additive_end = self.sprites.len() as u32;
+        if additive_end > 0 {
+            self.sprite_upload
+                .write(&self.gpu, bytemuck::cast_slice(&self.sprites));
         }
 
-        // Pass 2: Sliders (each into 4x MSAA slider buffer with isolated per-slider uniforms -> composite onto main_msaa)
-        for s_cmd in &sliders_to_draw {
-            let obj = &beatmap.objects[s_cmd.obj_idx];
-            let verts_owned;
-            let verts: &[SliderVertex] = if s_cmd.snake_end < 0.9999 {
-                if let OsuObjectKind::Slider(ref sl) = obj.kind {
-                    verts_owned = build_slider_mesh(
-                        obj.stacked_pos(),
-                        &sl.curve_points,
-                        &sl.curve_lengths,
-                        sl.total_distance,
-                        59.0 * obj.scale,
-                        s_cmd.snake_start,
-                        s_cmd.snake_end,
-                    );
-                    &verts_owned
-                } else {
+        let has_video = effective_video_alpha > 0.001;
+        if has_video {
+            self.video_tint.write(
+                &self.gpu,
+                [brightness, brightness, brightness, effective_video_alpha],
+            );
+        }
+
+        let mut slider_draws = Vec::with_capacity(sliders_to_draw.len());
+        for command in sliders_to_draw {
+            let obj = &beatmap.objects[command.obj_idx];
+            let dynamic_vertices;
+            let static_object;
+            let vertices = if command.snake_end < 0.9999 {
+                let OsuObjectKind::Slider(ref slider) = obj.kind else {
                     continue;
-                }
-            } else if let Some(cached) = self.slider_meshes.get(&s_cmd.obj_idx) {
+                };
+                dynamic_vertices = build_slider_mesh(
+                    obj.stacked_pos(),
+                    &slider.curve_points,
+                    &slider.curve_lengths,
+                    slider.total_distance,
+                    59.0 * obj.scale,
+                    command.snake_start,
+                    command.snake_end,
+                );
+                static_object = None;
+                &dynamic_vertices
+            } else if let Some(cached) = self.slider_meshes.get(&command.obj_idx) {
+                static_object = Some(command.obj_idx);
                 cached
             } else {
                 continue;
             };
-            if verts.is_empty() {
+            let Some(bounds) = SliderBounds::from_vertices(
+                vertices,
+                pf_origin_px,
+                pf_scale_px,
+                self.gpu.render_width,
+                self.gpu.render_height,
+            ) else {
                 continue;
-            }
+            };
 
-            let uni = SliderUniform {
+            let slot_index = slider_draws.len();
+            if slot_index == self.slider_slots.len() {
+                self.slider_slots.push(SliderSlot::new(&self.gpu));
+            }
+            let slot = &mut self.slider_slots[slot_index];
+            if static_object.is_none() || slot.static_object != static_object {
+                slot.vertices
+                    .write(&self.gpu, bytemuck::cast_slice(vertices));
+                slot.static_object = static_object;
+            }
+            let uniform = SliderUniform {
                 screen_size: [w, h],
                 playfield_origin: pf_origin_px.to_array(),
                 playfield_scale: pf_scale_px,
                 _pad0: 0.0,
                 _pad1: [0.0; 2],
-                border_color: s_cmd.border,
-                outer_color: s_cmd.outer,
-                inner_color: s_cmd.inner,
+                border_color: command.border,
+                outer_color: command.outer,
+                inner_color: command.inner,
             };
-            let uni_buf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&uni),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let uni_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.gpu.slider_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uni_buf.as_entire_binding(),
-                }],
-            });
+            self.gpu
+                .queue
+                .write_buffer(&slot.uniform, 0, bytemuck::bytes_of(&uniform));
+            slot.tint.write(&self.gpu, [1.0, 1.0, 1.0, command.alpha]);
+            slider_draws.push((bounds, vertices.len() as u32));
+        }
 
-            let alpha_buf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&[1.0_f32, 1.0, 1.0, s_cmd.alpha]),
-                usage: wgpu::BufferUsages::UNIFORM,
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("replay_frame"),
             });
-            let alpha_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.gpu.blit_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.gpu.slider_resolve_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.gpu.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: alpha_buf.as_entire_binding(),
-                    },
-                ],
-            });
+        let draw_sprites =
+            |pass: &mut wgpu::RenderPass<'_>, instances: Range<u32>, additive: bool| {
+                if !instances.is_empty() {
+                    let pipeline = if additive {
+                        &self.gpu.additive_pipeline
+                    } else {
+                        &self.gpu.normal_pipeline
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.gpu.sprite_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.sprite_upload.buffer().slice(..));
+                    pass.draw(0..6, instances);
+                }
+            };
+        {
+            let last = slider_draws.is_empty();
+            let mut pass = self.gpu.begin_main_pass(&mut encoder, true, last);
+            draw_sprites(&mut pass, 0..image_end, false);
+            if has_video {
+                pass.set_pipeline(&self.gpu.blit_pipeline);
+                pass.set_bind_group(0, &self.video_tint.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            draw_sprites(&mut pass, image_end..background_end, false);
+            if last {
+                draw_sprites(&mut pass, background_end..normal_end, false);
+                draw_sprites(&mut pass, normal_end..additive_end, true);
+            }
+        }
 
-            let vbuf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
+        let mut batch_start = 0;
+        while batch_start < slider_draws.len() {
+            // Disjoint sliders share one MSAA resolve. Overlapping sliders still
+            // resolve separately and composite in their original draw order.
+            let mut batch_end = batch_start + 1;
+            while let Some(&(next, _)) = slider_draws.get(batch_end) {
+                if slider_draws[batch_start..batch_end]
+                    .iter()
+                    .any(|&(bounds, _)| bounds.overlaps(next))
+                {
+                    break;
+                }
+                batch_end += 1;
+            }
             {
-                let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("slider_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &self.gpu.slider_msaa,
                         resolve_target: Some(&self.gpu.slider_resolve_view),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                            store: wgpu::StoreOp::Discard,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2738,76 +3018,42 @@ impl ReplayRenderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                spass.set_pipeline(&self.gpu.slider_pipeline);
-                spass.set_bind_group(0, &uni_bg, &[]);
-                spass.set_vertex_buffer(0, vbuf.slice(..));
-                spass.draw(0..verts.len() as u32, 0..1);
+                pass.set_pipeline(&self.gpu.slider_pipeline);
+                for (index, &(_, num_vertices)) in slider_draws
+                    .iter()
+                    .enumerate()
+                    .take(batch_end)
+                    .skip(batch_start)
+                {
+                    let slot = &self.slider_slots[index];
+                    pass.set_bind_group(0, &slot.geometry, &[]);
+                    pass.set_vertex_buffer(0, slot.vertices.buffer().slice(..));
+                    pass.draw(0..num_vertices, 0..1);
+                }
             }
-
-            // Blit slider resolve onto main_msaa
-            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("slider_blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.gpu.main_msaa,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            bpass.set_pipeline(&self.gpu.slider_blit_pipeline);
-            bpass.set_bind_group(0, &alpha_bg, &[]);
-            bpass.draw(0..3, 0..1);
-        }
-
-        // Pass 3: Foreground Normal + Additive sprites onto main_msaa -> resolve to scene_resolve_view
-        {
-            let mut fpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fg_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.gpu.main_msaa,
-                    resolve_target: Some(self.gpu.scene_resolve_view()),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            if !normal_fg.is_empty() {
-                let ibuf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::cast_slice(&normal_fg),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                fpass.set_pipeline(&self.gpu.normal_pipeline);
-                fpass.set_bind_group(0, &self.gpu.sprite_bind_group, &[]);
-                fpass.set_vertex_buffer(0, ibuf.slice(..));
-                fpass.draw(0..6, 0..normal_fg.len() as u32);
+            let last = batch_end == slider_draws.len();
+            let mut pass = self.gpu.begin_main_pass(&mut encoder, false, last);
+            pass.set_pipeline(&self.gpu.slider_blit_pipeline);
+            for (index, &(bounds, _)) in slider_draws
+                .iter()
+                .enumerate()
+                .take(batch_end)
+                .skip(batch_start)
+            {
+                bounds.apply(&mut pass);
+                pass.set_bind_group(0, &self.slider_slots[index].tint.bind_group, &[]);
+                pass.draw(0..3, 0..1);
             }
-
-            if !add_fg.is_empty() {
-                let abuf = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::cast_slice(&add_fg),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                fpass.set_pipeline(&self.gpu.additive_pipeline);
-                fpass.set_bind_group(0, &self.gpu.sprite_bind_group, &[]);
-                fpass.set_vertex_buffer(0, abuf.slice(..));
-                fpass.draw(0..6, 0..add_fg.len() as u32);
+            if last {
+                pass.set_scissor_rect(0, 0, self.gpu.render_width, self.gpu.render_height);
+                draw_sprites(&mut pass, background_end..normal_end, false);
+                draw_sprites(&mut pass, normal_end..additive_end, true);
             }
+            batch_start = batch_end;
         }
 
         self.gpu.run_downsample_if_needed(&mut encoder);
-        self.gpu.queue.submit(Some(encoder.finish()));
+        encoder
     }
 
     fn push_circle_piece(
@@ -3379,6 +3625,7 @@ impl ReplayRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_hud(
         &mut self,
         normal: &mut Vec<SpriteInstance>,
@@ -3390,6 +3637,8 @@ impl ReplayRenderer {
         tracker: &mut FrameStateTracker,
         hud: &HudSnapshot,
         time_ms: f64,
+        real_time_ms: f64,
+        clock_rate: f64,
         v_w: f32,
         v_scale: f32,
         alpha: f32,
@@ -3397,10 +3646,10 @@ impl ReplayRenderer {
         let mut has_skin_pp = false;
         let mut score_bounds: Option<(f32, f32, f32, f32)> = None;
 
-        // Combo burst behind HUD
-        if cfg.show_combo_burst && time_ms >= tracker.comboburst_start_ms && time_ms <= tracker.comboburst_start_ms + 1100.0 {
+        // Combo burst behind HUD (runs on real-time clock)
+        if cfg.show_combo_burst && real_time_ms >= tracker.comboburst_start_ms && real_time_ms <= tracker.comboburst_start_ms + 1100.0 {
             if let Some(ref cb_seq) = self.assets.comboburst {
-                let dt = time_ms - tracker.comboburst_start_ms;
+                let dt = real_time_ms - tracker.comboburst_start_ms;
                 let reg = cb_seq.frame_at(dt, false);
                 let bw = reg.display_width() * v_scale;
                 let bh = reg.display_height() * v_scale;
@@ -3531,7 +3780,7 @@ impl ReplayRenderer {
                     let c = hud.combo;
                     if c > 0 {
                         let base_pos = Vec2::new(anchor_pos.x + 10.0 * v_scale, anchor_pos.y - 10.0 * v_scale);
-                        let pop_dt = time_ms - tracker.combo_pop_start_ms;
+                        let pop_dt = real_time_ms - tracker.combo_pop_start_ms;
                         // Match osu!lazer LegacyDefaultComboCounter: hold previous value for 160ms while new value pops in
                         let shown_c = if pop_dt >= 0.0 && pop_dt < 160.0 && tracker.combo_prev_val > 0 && c == tracker.combo_pop_val {
                             tracker.combo_prev_val
@@ -4017,7 +4266,7 @@ impl ReplayRenderer {
                         .get("template")
                         .and_then(|v| v.as_str())
                         .unwrap_or("{Label}: {Value}");
-                    let txt = format_beatmap_attribute(attr_id, tmpl, beatmap, sim);
+                    let txt = format_beatmap_attribute(attr_id, tmpl, beatmap, sim, clock_rate);
                     let col = comp
                         .settings
                         .get("text_colour")
@@ -4681,16 +4930,13 @@ impl ReplayRenderer {
         let digits = if replay.is_legacy_score { 8 } else { 7 };
         let score_str = format!("{:0width$}", st.total_score.max(0), width = digits);
         let score_sc = (if new_layout { 1.3 } else { 1.05 }) * v_scale;
-        push_font_string(
+        self.push_result_number(
             normal,
-            &self.assets.font_score,
             &score_str,
-            Vec2::new(220.0 * magic, 94.0 * magic),
+            [220.0 * magic, 94.0 * magic],
             score_sc,
             [0.5, 0.5],
-            0.0,
-            [1.0, 1.0, 1.0, alpha],
-            None,
+            alpha,
         );
 
         // Hit counts: 300, 100, 50, 0
@@ -4700,7 +4946,7 @@ impl ReplayRenderer {
             (self.assets.hit50.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_50), 40.0, 280.0, 440.0),
             (self.assets.hit0.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_miss), 240.0, 280.0, 660.0),
         ];
-        for (icon_opt, txt, ix, iy, delay) in count_rows {
+        for ((icon_opt, txt, ix, iy, delay), label) in count_rows.into_iter().zip(["300", "100", "50", "Miss"]) {
             let elem_t = ((elapsed_ms - delay) / 300.0).clamp(0.0, 1.0) as f32;
             let elem_a = elem_t * alpha;
             if elem_a <= 0.005 {
@@ -4719,21 +4965,23 @@ impl ReplayRenderer {
                     flags: 0,
                     extra: [0.0; 4],
                 });
+            } else {
+                self.gpu.atlas.push_text_instances(
+                    &self.gpu.queue, normal, label, [ix * magic, iy * magic],
+                    19.0 * magic, 0.5, 0.5, [0.85, 0.85, 0.85, elem_a],
+                );
             }
             let txt_t = ((elapsed_ms - delay - 150.0) / 280.0).clamp(0.0, 1.0) as f32;
             if txt_t > 0.005 {
                 let y_off = if new_layout { -16.0 } else { -25.0 };
                 let x_slide = -40.0 * (1.0 - ease_out_quad(txt_t));
-                push_font_string(
+                self.push_result_number(
                     normal,
-                    &self.assets.font_score,
                     &txt,
-                    Vec2::new((ix + 40.0 + x_slide) * magic, (iy + y_off) * magic),
+                    [(ix + 40.0 + x_slide) * magic, (iy + y_off) * magic],
                     1.12 * v_scale,
                     [0.0, 0.0],
-                    0.0,
-                    [1.0, 1.0, 1.0, txt_t * alpha],
-                    None,
+                    txt_t * alpha,
                 );
             }
         }
@@ -4752,17 +5000,19 @@ impl ReplayRenderer {
                 flags: 0,
                 extra: [0.0; 4],
             });
+        } else {
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue, normal, "Max combo", [15.0 * magic, (320.0 - row4_off) * magic],
+                15.0 * magic, 0.0, 0.0, [0.85, 0.85, 0.85, alpha],
+            );
         }
-        push_font_string(
+        self.push_result_number(
             normal,
-            &self.assets.font_score,
             &format!("{}x", st.max_combo),
-            Vec2::new((80.0 - 65.0) * magic, (320.0 + 10.0) * magic),
+            [15.0 * magic, 330.0 * magic],
             1.12 * v_scale,
             [0.0, 0.0],
-            0.0,
-            [1.0, 1.0, 1.0, alpha],
-            None,
+            alpha,
         );
 
         if let Some(acc_reg) = self.assets.ranking_accuracy {
@@ -4777,17 +5027,19 @@ impl ReplayRenderer {
                 flags: 0,
                 extra: [0.0; 4],
             });
+        } else {
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue, normal, "Accuracy", [194.0 * magic, (320.0 - row4_off) * magic],
+                15.0 * magic, 0.0, 0.0, [0.85, 0.85, 0.85, alpha],
+            );
         }
-        push_font_string(
+        self.push_result_number(
             normal,
-            &self.assets.font_score,
             &format!("{:.2}%", st.accuracy),
-            Vec2::new((280.0 - 86.0) * magic, (320.0 + 10.0) * magic),
+            [194.0 * magic, 330.0 * magic],
             1.12 * v_scale,
             [0.0, 0.0],
-            0.0,
-            [1.0, 1.0, 1.0, alpha],
-            None,
+            alpha,
         );
 
         // Health Graph (ranking-graph + real health curve)
@@ -4888,9 +5140,9 @@ impl ReplayRenderer {
             });
         }
 
+        let g_pos = [(v_w - 120.0 * 1.6) * v_scale, grade_y];
+        let g_t = (elapsed_ms / 900.0).clamp(0.0, 1.0) as f32;
         if let Some(&g_reg) = self.assets.grades.get(&st.rank) {
-            let g_pos = [(v_w - 120.0 * 1.6) * v_scale, grade_y];
-            let g_t = (elapsed_ms / 900.0).clamp(0.0, 1.0) as f32;
             let g_sc = (2.0 - ease_in_quad(g_t)) * v_scale;
             normal.push(SpriteInstance {
                 pos: g_pos,
@@ -4919,6 +5171,11 @@ impl ReplayRenderer {
                     extra: [0.0; 4],
                 });
             }
+        } else {
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue, normal, &st.rank, g_pos,
+                64.0 * magic, 0.5, 0.5, [1.0, 1.0, 1.0, ease_in_quad(g_t) * alpha],
+            );
         }
 
         // Mod icons
@@ -4939,6 +5196,14 @@ impl ReplayRenderer {
                     extra: [0.0; 4],
                 });
                 mx -= m_reg.display_width() * sc * 0.85;
+            } else {
+                let size = 20.0 * magic;
+                let (width, _) = self.gpu.atlas.measure_text(&self.gpu.queue, acr, size);
+                self.gpu.atlas.push_text_instances(
+                    &self.gpu.queue, normal, acr, [mx, my],
+                    size, 1.0, 0.5, [0.85, 0.85, 0.85, alpha],
+                );
+                mx -= width + 12.0 * v_scale;
             }
         }
 
@@ -4972,6 +5237,28 @@ impl ReplayRenderer {
             0.5,
             [0.98, 0.78, 0.94, alpha],
         );
+    }
+
+    fn push_result_number(
+        &mut self,
+        normal: &mut Vec<SpriteInstance>,
+        value: &str,
+        position: [f32; 2],
+        scale: f32,
+        origin: [f32; 2],
+        alpha: f32,
+    ) {
+        let color = [1.0, 1.0, 1.0, alpha];
+        let font = &self.assets.font_score;
+        if value.chars().all(|c| font.glyph(c).is_some()) {
+            push_font_string(
+                normal, font, value, Vec2::from_array(position), scale, origin, 0.0, color, None,
+            );
+        } else {
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue, normal, value, position, 38.0 * scale, origin[0], origin[1], color,
+            );
+        }
     }
 }
 
@@ -5034,27 +5321,31 @@ fn fmt_attr_num(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Formats osu!lazer `BeatmapAttributeText` templates according to `ppy/osu` `BeatmapAttribute` enum order.
+/// Formats osu!lazer `BeatmapAttributeText` templates according to `ppy/osu` `OsuRuleset.GetAdjustedDisplayDifficulty`.
 fn format_beatmap_attribute(
     attr_id: i64,
     tmpl: &str,
     beatmap: &ProcessedBeatmap,
     sim: &SimulationResult,
+    clock_rate: f64,
 ) -> String {
+    let rate = clock_rate.max(0.05);
     let bpm_raw = beatmap
         .timing_points
         .iter()
         .find(|t| t.beat_len > 0.0)
-        .map(|t| 60_000.0 / t.beat_len)
-        .unwrap_or(120.0);
-    let len_secs = ((beatmap.last_object_end_time - beatmap.first_object_time.min(0.0)).max(0.0) / 1000.0).round() as u64;
+        .map(|t| (60_000.0 / t.beat_len) * rate)
+        .unwrap_or(120.0 * rate);
+    let len_secs = ((beatmap.last_object_end_time - beatmap.first_object_time.min(0.0)).max(0.0) / rate / 1000.0).round() as u64;
     let ranked = if beatmap.beatmap_id > 0 { "Ranked" } else { "Local" };
+
+    let (eff_ar, eff_od) = beatmap.difficulty.display_ar_od(rate);
 
     let attrs: [(&str, &str, String); 14] = [
         ("{CircleSize}", "CS", fmt_attr_num(beatmap.difficulty.cs as f64)),
         ("{HPDrain}", "HP", fmt_attr_num(beatmap.difficulty.hp as f64)),
-        ("{Accuracy}", "OD", fmt_attr_num(beatmap.difficulty.od as f64)),
-        ("{ApproachRate}", "AR", fmt_attr_num(beatmap.difficulty.ar as f64)),
+        ("{Accuracy}", "OD", fmt_attr_num(eff_od)),
+        ("{ApproachRate}", "AR", fmt_attr_num(eff_ar)),
         ("{StarRating}", "Stars", format!("{:.2}*", sim.final_stats.star_rating)),
         ("{Title}", "Title", beatmap.title.clone()),
         ("{Artist}", "Artist", beatmap.artist.clone()),

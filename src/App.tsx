@@ -75,8 +75,26 @@ export default function App() {
   const [skinSummary, setSkinSummary] = useState<SkinSummary | null>(null);
 
   const [session, setSession] = useState<PreparedSessionPayload | null>(null);
-  const [renderCfg, setRenderCfg] = useState<RenderConfig>(DEFAULT_CONFIG);
-  const [fpsInput, setFpsInput] = useState<string>(String(DEFAULT_CONFIG.fps));
+  const [renderCfg, setRenderCfg] = useState<RenderConfig>(() => {
+    try {
+      const saved = localStorage.getItem('tfgosu_render_cfg');
+      if (saved) {
+        return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return DEFAULT_CONFIG;
+  });
+  const [fpsInput, setFpsInput] = useState<string>(String(renderCfg.fps));
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tfgosu_render_cfg', JSON.stringify(renderCfg));
+    } catch {
+      // ignore storage errors
+    }
+  }, [renderCfg]);
   const [outputPath, setOutputPath] = useState<string>('');
 
   const [previewMode, setPreviewMode] = useState<'gameplay' | 'end'>('gameplay');
@@ -531,19 +549,26 @@ export default function App() {
                     >
                       <span className="tag">Игрок: {session.replay.player_name}</span>
                       <span className="tag">
-                        AR {session.beatmap.ar.toFixed(1)} • CS {session.beatmap.cs.toFixed(1)} •
-                        OD {session.beatmap.od.toFixed(1)}
+                        AR {(session.beatmap.effective_ar ?? session.beatmap.ar).toFixed(1)} • CS{' '}
+                        {session.beatmap.cs.toFixed(1)} • OD{' '}
+                        {(session.beatmap.effective_od ?? session.beatmap.od).toFixed(1)}
                       </span>
                       <span className="tag">
                         300:{session.stats.count_300} / 100:{session.stats.count_100} / 50:
                         {session.stats.count_50} / ✕:{session.stats.count_miss}
                       </span>
                       {session.beatmap.has_video && (
-                        <span className="tag pp">Видео карты</span>
+                        <span className="tag pp">
+                          {renderCfg.show_beatmap_video ? 'Видео карты: вкл' : 'Видео карты: выкл'}
+                        </span>
                       )}
                       {session.replay.mods.map((m) => (
                         <span key={m} className="tag mod">
                           {m}
+                          {(m === 'DT' || m === 'NC' || m === 'HT' || m === 'DC') &&
+                          Math.abs(session.replay.clock_rate - (m === 'HT' || m === 'DC' ? 0.75 : 1.5)) > 0.005
+                            ? ` ${session.replay.clock_rate.toFixed(2)}x`
+                            : ''}
                         </span>
                       ))}
                     </div>

@@ -545,6 +545,36 @@ impl GpuContext {
         self.ssaa_resolve_view.as_ref().unwrap_or(&self.main_resolve_view)
     }
 
+    pub(crate) fn begin_main_pass<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        clear: bool,
+        resolve: bool,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("main_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.main_msaa,
+                resolve_target: resolve.then(|| self.scene_resolve_view()),
+                ops: wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: if resolve {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+    }
+
     pub fn run_downsample_if_needed(&self, encoder: &mut wgpu::CommandEncoder) {
         let (Some(pipe), Some(bg)) = (&self.downsample_pipeline, &self.downsample_bind_group) else {
             return;
@@ -1072,6 +1102,29 @@ impl GpuContext {
             },
         );
     }
+
+    pub(crate) fn copy_frame_to_buffer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffer: &wgpu::Buffer,
+    ) {
+        encoder.copy_texture_to_buffer(
+            self.main_resolve_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(aligned_bytes_per_row(self.width)),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 pub fn aligned_bytes_per_row(width: u32) -> u32 {
@@ -1081,13 +1134,21 @@ pub fn aligned_bytes_per_row(width: u32) -> u32 {
 }
 
 pub fn extract_tight_rgba(mapped: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    copy_tight_rgba(mapped, width, height, &mut out);
+    out
+}
+
+pub(crate) fn copy_tight_rgba(mapped: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
     let row_bytes = (width * 4) as usize;
     let padded_bpr = aligned_bytes_per_row(width) as usize;
+    out.clear();
     if padded_bpr == row_bytes {
         let need = row_bytes * (height as usize);
-        return mapped[..need.min(mapped.len())].to_vec();
+        out.extend_from_slice(&mapped[..need.min(mapped.len())]);
+        return;
     }
-    let mut out = Vec::with_capacity(row_bytes * (height as usize));
+    out.reserve(row_bytes * (height as usize));
     for y in 0..(height as usize) {
         let start = y * padded_bpr;
         let end = start + row_bytes;
@@ -1095,7 +1156,6 @@ pub fn extract_tight_rgba(mapped: &[u8], width: u32, height: u32) -> Vec<u8> {
             out.extend_from_slice(&mapped[start..end]);
         }
     }
-    out
 }
 
 pub fn build_slider_mesh(
@@ -1158,8 +1218,16 @@ pub fn build_slider_mesh(
         sub_pts.push(p_end);
     }
 
-    let cap_segments = 72usize;
-    let mut verts = Vec::with_capacity(sub_pts.len() * (12 + cap_segments * 3));
+    const CAP_SEGMENTS: usize = 72;
+    static CAP_DIRECTIONS: std::sync::OnceLock<[Vec2; CAP_SEGMENTS + 1]> = std::sync::OnceLock::new();
+    let cap_directions = CAP_DIRECTIONS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let angle = (i as f32 / CAP_SEGMENTS as f32) * std::f32::consts::TAU;
+            Vec2::new(angle.cos(), angle.sin())
+        })
+    });
+    let cap_offsets = cap_directions.map(|direction| direction * radius);
+    let mut verts = Vec::with_capacity(sub_pts.len() * (12 + CAP_SEGMENTS * 3));
 
     // Segment quads (split along spine for exact radial_dist = 0 at center, 1 at edge)
     for w in sub_pts.windows(2) {
@@ -1195,11 +1263,9 @@ pub fn build_slider_mesh(
 
     // Round caps / joints at every vertex
     for &c in &sub_pts {
-        for s in 0..cap_segments {
-            let a0 = (s as f32 / cap_segments as f32) * std::f32::consts::TAU;
-            let a1 = ((s + 1) as f32 / cap_segments as f32) * std::f32::consts::TAU;
-            let p0 = c + Vec2::new(a0.cos(), a0.sin()) * radius;
-            let p1 = c + Vec2::new(a1.cos(), a1.sin()) * radius;
+        for offsets in cap_offsets.windows(2) {
+            let p0 = c + offsets[0];
+            let p1 = c + offsets[1];
             verts.push(SliderVertex { pos: [c.x, c.y], radial_dist: 0.0 });
             verts.push(SliderVertex { pos: [p0.x, p0.y], radial_dist: 1.0 });
             verts.push(SliderVertex { pos: [p1.x, p1.y], radial_dist: 1.0 });

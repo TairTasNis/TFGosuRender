@@ -110,8 +110,10 @@ export interface BeatmapSummaryDto {
   version: string;
   creator: string;
   ar: number;
+  effective_ar?: number;
   cs: number;
   od: number;
+  effective_od?: number;
   hp: number;
   objects_count: number;
   gameplay_start_ms: number;

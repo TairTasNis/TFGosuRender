@@ -54,7 +54,6 @@ impl JudgementKind {
                 | Self::Meh
                 | Self::LargeTickHit
                 | Self::SliderTailHit
-                | Self::SmallTickHit
         )
     }
 
@@ -1134,6 +1133,14 @@ pub fn simulate_replay(beatmap: &ProcessedBeatmap, replay: &ParsedReplay) -> Sim
         1.0
     };
 
+    let score_multiplier = replay
+        .lazer_info
+        .as_ref()
+        .and_then(|i| i.total_score_without_mods)
+        .filter(|&wo| wo >= 1_000 && replay.total_score > 0 && replay.mods.da_ar.is_some())
+        .map(|wo| replay.total_score as f64 / wo as f64)
+        .unwrap_or_else(|| replay.mods.score_multiplier(false));
+
     let compute_score = |acc: f64, combo_p: f64, acc_cnt: usize, bonus: f64| -> i64 {
         let cp = if max_combo_portion > 0.0 {
             combo_p / max_combo_portion
@@ -1145,7 +1152,8 @@ pub fn simulate_replay(beatmap: &ProcessedBeatmap, replay: &ParsedReplay) -> Sim
         } else {
             1.0
         };
-        (500_000.0 * acc * cp + 500_000.0 * acc.powi(5) * ap + bonus).round() as i64
+        let without_mods = (500_000.0 * acc * cp + 500_000.0 * acc.powi(5) * ap + bonus).round();
+        (without_mods * score_multiplier).round() as i64
     };
 
     let compute_rank = |acc: f64, misses: u32, cnt300: u32, cnt50: u32, cnt100: u32| -> String {
@@ -1321,7 +1329,7 @@ pub fn simulate_replay(beatmap: &ProcessedBeatmap, replay: &ParsedReplay) -> Sim
         });
     }
 
-    // Use authoritative .osr score/stats for final card if lazer_info exists, while keeping simulated gradual PP/events
+    // The replay header supplies the final score and basic results for both formats.
     let final_diff = Difficulty::new()
         .mods(replay.mods.rosu_mods_bits)
         .clock_rate(replay.mods.clock_rate)
@@ -1354,23 +1362,18 @@ pub fn simulate_replay(beatmap: &ProcessedBeatmap, replay: &ParsedReplay) -> Sim
                 replay.effective_rank(),
             )
         } else {
-            let last_hud = hud_timeline.last();
             (
-                c300,
-                c100,
-                c50,
-                cmiss,
-                max_combo,
+                replay.count_300 as u32,
+                replay.count_100 as u32,
+                replay.count_50 as u32,
+                replay.count_miss as u32,
+                replay.max_combo as u32,
                 c_large_tick_hit,
                 c_large_tick_miss,
                 c_tail_hit,
                 c_ignore_miss,
-                if replay.total_score > 0 {
-                    replay.total_score as i64
-                } else {
-                    last_hud.map(|h| h.total_score).unwrap_or(0)
-                },
-                last_hud.map(|h| h.accuracy).unwrap_or(100.0),
+                replay.total_score as i64,
+                replay.accuracy_percent(),
                 replay.effective_rank(),
             )
         };

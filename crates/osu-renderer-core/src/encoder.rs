@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
@@ -78,9 +78,15 @@ pub fn probe_ffmpeg_encoders() -> EncoderCapabilities {
 
 pub struct VideoEncoderPipe {
     tx: Option<Sender<Vec<u8>>>,
+    recycled_frames: Receiver<Vec<u8>>,
     writer_thread: Option<JoinHandle<Result<()>>>,
+    stderr_thread: Option<JoinHandle<std::io::Result<Vec<u8>>>>,
     child: Child,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("FFmpeg writer channel closed unexpectedly")]
+pub(crate) struct FrameChannelClosed;
 
 impl VideoEncoderPipe {
     pub fn spawn(
@@ -151,7 +157,7 @@ impl VideoEncoderPipe {
 
         cmd.args(["-pix_fmt", "yuv420p"]);
         if wav_audio_path.is_some() {
-            cmd.args(["-c:a", "aac", "-b:a", "320k", "-shortest"]);
+            cmd.args(["-c:a", "aac", "-b:a", "320k", "-af", "apad", "-shortest"]);
         }
         cmd.args(["-movflags", "+faststart"]);
         cmd.arg(output_mp4_path);
@@ -162,11 +168,23 @@ impl VideoEncoderPipe {
 
         let mut child = cmd.spawn().context("Failed to spawn ffmpeg encoder process")?;
         let mut stdin = child.stdin.take().context("Failed to capture ffmpeg stdin")?;
+        let mut stderr = child.stderr.take().context("Failed to capture ffmpeg stderr")?;
+        let stderr_thread = std::thread::spawn(move || {
+            let mut diagnostics = Vec::new();
+            stderr.read_to_end(&mut diagnostics)?;
+            Ok(diagnostics)
+        });
 
-        let (tx, rx) = bounded::<Vec<u8>>(8);
+        // Bound queued frames by bytes as well as count so large resolutions
+        // retain enough room for GPU readback and FFmpeg's own buffers.
+        let frame_bytes = width as usize * height as usize * 4;
+        let queue_depth = (64 * 1024 * 1024 / frame_bytes.max(1)).clamp(1, 8);
+        let (tx, rx) = bounded::<Vec<u8>>(queue_depth);
+        let (recycle, recycled_frames) = bounded(queue_depth + 2);
         let writer_thread = std::thread::spawn(move || -> Result<()> {
             while let Ok(frame_bytes) = rx.recv() {
                 stdin.write_all(&frame_bytes)?;
+                let _ = recycle.try_send(frame_bytes);
             }
             stdin.flush()?;
             Ok(())
@@ -174,41 +192,56 @@ impl VideoEncoderPipe {
 
         Ok(Self {
             tx: Some(tx),
+            recycled_frames,
             writer_thread: Some(writer_thread),
+            stderr_thread: Some(stderr_thread),
             child,
         })
     }
 
+    pub(crate) fn acquire_frame(&self) -> Vec<u8> {
+        self.recycled_frames.try_recv().unwrap_or_default()
+    }
+
     pub fn send_frame(&self, rgba_bytes: Vec<u8>) -> Result<()> {
         if let Some(ref tx) = self.tx {
-            tx.send(rgba_bytes)
-                .map_err(|_| anyhow::anyhow!("FFmpeg writer channel closed unexpectedly"))?;
+            tx.send(rgba_bytes).map_err(|_| FrameChannelClosed)?;
         }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
         drop(self.tx.take());
-        if let Some(jh) = self.writer_thread.take() {
-            let _ = jh.join();
-        }
-        let out = self.child.wait_with_output()?;
-        if !out.status.success() {
+        let status = self.child.wait()?;
+        let writer = self.writer_thread.take().unwrap().join();
+        let stderr = self.stderr_thread.take().unwrap().join()
+            .map_err(|_| anyhow::anyhow!("FFmpeg diagnostics thread panicked"))??;
+        if !status.success() {
             bail!(
                 "FFmpeg failed with status {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
+                status,
+                String::from_utf8_lossy(&stderr)
             );
         }
+        writer.map_err(|_| anyhow::anyhow!("FFmpeg writer thread panicked"))??;
         Ok(())
     }
 
-    pub fn abort(mut self) {
-        drop(self.tx.take());
-        let _ = self.child.kill();
-        if let Some(jh) = self.writer_thread.take() {
-            let _ = jh.join();
+    pub fn abort(self) {
+        drop(self);
+    }
+}
+
+impl Drop for VideoEncoderPipe {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer_thread.take() {
+            drop(self.tx.take());
+            let _ = self.child.kill();
+            let _ = writer.join();
+            let _ = self.child.wait();
         }
-        let _ = self.child.wait();
+        if let Some(stderr) = self.stderr_thread.take() {
+            let _ = stderr.join();
+        }
     }
 }

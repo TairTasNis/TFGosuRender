@@ -102,7 +102,10 @@ pub struct ParsedMods {
     pub perfect: bool,
     pub double_time: bool,
     pub nightcore: bool,
+    pub daycore: bool,
+    pub adjust_pitch: bool,
     pub hidden: bool,
+    pub hidden_only_fade_approach_circles: bool,
     pub flashlight: bool,
     pub spun_out: bool,
     pub relax: bool,
@@ -137,7 +140,10 @@ impl ParsedMods {
         let mut perfect = false;
         let mut double_time = false;
         let mut nightcore = false;
+        let mut daycore = false;
+        let mut adjust_pitch = false;
         let mut hidden = false;
+        let mut hidden_only_fade_approach_circles = false;
         let mut flashlight = false;
         let mut spun_out = false;
         let mut relax = false;
@@ -173,8 +179,26 @@ impl ParsedMods {
                         no_fail = true;
                         rosu_bits |= 1 << 0;
                     }
-                    "HT" | "DC" => {
+                    "HT" => {
                         half_time = true;
+                        rosu_bits |= 1 << 8;
+                        clock_rate = m
+                            .settings
+                            .get("speed_change")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.75);
+                        if m.settings
+                            .get("adjust_pitch")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            adjust_pitch = true;
+                        }
+                    }
+                    "DC" => {
+                        daycore = true;
+                        half_time = true;
+                        adjust_pitch = true;
                         rosu_bits |= 1 << 8;
                         clock_rate = m
                             .settings
@@ -202,10 +226,18 @@ impl ParsedMods {
                             .get("speed_change")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(1.5);
+                        if m.settings
+                            .get("adjust_pitch")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            adjust_pitch = true;
+                        }
                     }
                     "NC" => {
                         nightcore = true;
                         double_time = true;
+                        adjust_pitch = true;
                         rosu_bits |= (1 << 6) | (1 << 9);
                         clock_rate = m
                             .settings
@@ -216,6 +248,11 @@ impl ParsedMods {
                     "HD" => {
                         hidden = true;
                         rosu_bits |= 1 << 3;
+                        hidden_only_fade_approach_circles = m
+                            .settings
+                            .get("only_fade_approach_circles")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                     }
                     "FL" => {
                         flashlight = true;
@@ -314,6 +351,7 @@ impl ParsedMods {
             perfect = (legacy_bits & (1 << 14)) != 0;
             nightcore = (legacy_bits & (1 << 9)) != 0;
             double_time = (legacy_bits & (1 << 6)) != 0 || nightcore;
+            adjust_pitch = nightcore;
             hidden = (legacy_bits & (1 << 3)) != 0;
             flashlight = (legacy_bits & (1 << 10)) != 0;
             spun_out = (legacy_bits & (1 << 12)) != 0;
@@ -339,7 +377,10 @@ impl ParsedMods {
             perfect,
             double_time,
             nightcore,
+            daycore,
+            adjust_pitch,
             hidden,
+            hidden_only_fade_approach_circles,
             flashlight,
             spun_out,
             relax,
@@ -357,6 +398,88 @@ impl ParsedMods {
             rosu_mods_bits: rosu_bits,
             lazer_mods_json: stored_lazer,
         }
+    }
+}
+
+impl ParsedMods {
+    /// Returns `(pitch_rate, tempo_rate)` matching osu!lazer `ModDoubleTime`/`ModNightcore`/`RateAdjustModHelper`.
+    pub fn rate_pitch_and_tempo(&self) -> (f64, f64) {
+        if self.nightcore {
+            (1.5, self.clock_rate / 1.5)
+        } else if self.daycore {
+            (0.75, self.clock_rate / 0.75)
+        } else if self.adjust_pitch {
+            (self.clock_rate, 1.0)
+        } else {
+            (1.0, self.clock_rate)
+        }
+    }
+
+    /// Computes osu!lazer mod score multiplier (`OsuScoreMultiplierCalculatorV2` / `V1`).
+    pub fn score_multiplier(&self, use_v1: bool) -> f64 {
+        let mut mult = 1.0;
+        if self.easy {
+            mult *= if use_v1 { 0.5 } else { 0.8 };
+        }
+        if self.no_fail {
+            mult *= 0.5;
+        }
+        if self.hard_rock {
+            mult *= if use_v1 { 1.06 } else { 1.09 };
+        }
+        if self.hidden {
+            if use_v1 {
+                if !self.hidden_only_fade_approach_circles {
+                    mult *= 1.06;
+                }
+            } else {
+                let mut hm = 1.04;
+                if self.hidden_only_fade_approach_circles {
+                    hm -= 0.02;
+                }
+                mult *= hm;
+            }
+        }
+        if self.double_time || self.nightcore || self.half_time || self.daycore {
+            if use_v1 {
+                let v = (self.clock_rate * 10.0).floor() / 10.0 - 1.0;
+                mult *= if self.clock_rate >= 1.0 {
+                    1.0 + v / 5.0
+                } else {
+                    0.6 + v
+                };
+            } else if self.clock_rate >= 1.0 {
+                let v = (self.clock_rate * 10.0).floor() / 10.0;
+                let penalty = if (v - 1.5).abs() > 1e-9 && (v - 1.0).abs() > 1e-9 {
+                    0.01
+                } else {
+                    0.0
+                };
+                mult *= (v - 1.0) * 0.46 + 1.0 - penalty;
+            } else {
+                let v = (self.clock_rate * 20.0).floor() / 20.0;
+                mult *= v * 1.4 - 0.5;
+            }
+        }
+        if self.flashlight {
+            mult *= if use_v1 { 1.12 } else { 1.2 };
+        }
+        if self.spun_out {
+            mult *= if use_v1 { 0.9 } else { 0.95 };
+        }
+        if self.relax || self.autopilot {
+            mult *= 0.1;
+        }
+        if self.classic {
+            mult *= if use_v1 {
+                0.96
+            } else if self.classic_note_lock {
+                0.985
+            } else {
+                0.96
+            };
+        }
+        mult
     }
 }
 

@@ -165,6 +165,61 @@ pub fn lookup_beatmapset_by_md5(md5: &str, client: &reqwest::blocking::Client) -
     bail!("Beatmap MD5 {md5} not found on any osu! mirror (osu.direct / catboy.best / sayobot)")
 }
 
+fn osz_has_declared_videos(osz_bytes: &[u8]) -> bool {
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(osz_bytes)) else {
+        return false;
+    };
+    let mut entry_names = Vec::with_capacity(archive.len());
+    let mut required_videos = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(mut file) = archive.by_index(i) else {
+            continue;
+        };
+        let Some(rel) = file.enclosed_name().map(|p| p.to_string_lossy().replace('\\', "/")) else {
+            continue;
+        };
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".osu") || lower.ends_with(".osb") {
+            let mut buf = Vec::with_capacity(file.size() as usize);
+            if file.read_to_end(&mut buf).is_ok() {
+                let (vfile, _) = crate::beatmap::parse_beatmap_video_event(&buf);
+                if !vfile.is_empty() {
+                    required_videos.push(vfile);
+                }
+            }
+        }
+        entry_names.push(lower);
+    }
+    if required_videos.is_empty() {
+        return true;
+    }
+    required_videos.iter().all(|req| {
+        let req_lower = req.replace('\\', "/").to_ascii_lowercase();
+        let req_base = Path::new(&req_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&req_lower);
+        entry_names.iter().any(|e| {
+            e == &req_lower
+                || Path::new(e)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|b| b == req_base)
+        })
+    })
+}
+
+fn beatmap_missing_video_asset(set_dir: &Path, osu_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(osu_path) else {
+        return false;
+    };
+    let (video_file, _) = crate::beatmap::prefer_available_video(
+        set_dir,
+        crate::beatmap::parse_beatmap_video_event(&bytes),
+    );
+    !video_file.is_empty() && crate::beatmap::resolve_asset_path(set_dir, &video_file).is_none()
+}
+
 pub fn download_osz_from_mirrors(
     beatmapset_id: u64,
     client: &reqwest::blocking::Client,
@@ -178,12 +233,20 @@ pub fn download_osz_from_mirrors(
     ];
 
     let mut errors = Vec::new();
+    let mut fallback_novideo_osz: Option<Vec<u8>> = None;
     for url in mirror_urls {
         match client.get(&url).send() {
             Ok(resp) if resp.status().is_success() => {
                 match resp.bytes() {
                     Ok(b) if b.len() > 22 && &b[0..2] == b"PK" => {
-                        return Ok(b.to_vec());
+                        let vec = b.to_vec();
+                        if osz_has_declared_videos(&vec) {
+                            return Ok(vec);
+                        }
+                        if fallback_novideo_osz.is_none() {
+                            fallback_novideo_osz = Some(vec);
+                        }
+                        errors.push(format!("{url}: archive stripped beatmap video"));
                     }
                     Ok(b) => errors.push(format!("{url}: invalid zip header ({} bytes)", b.len())),
                     Err(e) => errors.push(format!("{url}: read error {e}")),
@@ -194,13 +257,17 @@ pub fn download_osz_from_mirrors(
         }
     }
 
+    if let Some(osz) = fallback_novideo_osz {
+        return Ok(osz);
+    }
+
     Err(anyhow!(
         "Failed to download beatmapset {beatmapset_id} from all mirrors:\n{}",
         errors.join("\n")
     ))
 }
 
-fn extract_osz_safe(osz_bytes: &[u8], dest_dir: &Path) -> Result<()> {
+fn extract_osz_safe(osz_bytes: &[u8], dest_dir: &Path, keep_existing: bool) -> Result<()> {
     std::fs::create_dir_all(dest_dir)?;
     let mut archive = ZipArchive::new(Cursor::new(osz_bytes)).context("Invalid .osz archive")?;
 
@@ -212,6 +279,9 @@ fn extract_osz_safe(osz_bytes: &[u8], dest_dir: &Path) -> Result<()> {
         let out_path = dest_dir.join(rel_path);
         if file.is_dir() {
             std::fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if keep_existing && out_path.is_file() {
             continue;
         }
         if let Some(parent) = out_path.parent() {
@@ -235,14 +305,22 @@ pub fn ensure_beatmap_for_md5(
     let beatmaps_dir = root.join("beatmaps");
     std::fs::create_dir_all(&beatmaps_dir)?;
 
-    if let Some((set_id, set_dir, osu_path)) = find_cached_osu_by_md5(&beatmaps_dir, beatmap_md5) {
-        return build_resolved_info(set_id, None, set_dir, osu_path, beatmap_md5.to_string());
-    }
-
     let client = reqwest::blocking::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) TFGosuRenderer/0.1")
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
+
+    if let Some((set_id, set_dir, osu_path)) = find_cached_osu_by_md5(&beatmaps_dir, beatmap_md5) {
+        if set_id > 0 && beatmap_missing_video_asset(&set_dir, &osu_path) {
+            if let Ok(osz_bytes) = download_osz_from_mirrors(set_id, &client) {
+                if osz_has_declared_videos(&osz_bytes) {
+                    let _ = extract_osz_safe(&osz_bytes, &set_dir, true);
+                    update_md5_index(&beatmaps_dir, &set_dir);
+                }
+            }
+        }
+        return build_resolved_info(set_id, None, set_dir, osu_path, beatmap_md5.to_string());
+    }
 
     let (set_id, bm_id) = match known_beatmapset_id {
         Some(id) if id > 0 => (id, None),
@@ -250,11 +328,9 @@ pub fn ensure_beatmap_for_md5(
     };
 
     let set_dir = beatmaps_dir.join(set_id.to_string());
-    if !set_dir.exists() || find_osu_in_dir(&set_dir, beatmap_md5).is_none() {
-        let osz_bytes = download_osz_from_mirrors(set_id, &client)?;
-        extract_osz_safe(&osz_bytes, &set_dir)?;
-        update_md5_index(&beatmaps_dir, &set_dir);
-    }
+    let osz_bytes = download_osz_from_mirrors(set_id, &client)?;
+    extract_osz_safe(&osz_bytes, &set_dir, false)?;
+    update_md5_index(&beatmaps_dir, &set_dir);
 
     let osu_path = find_osu_in_dir(&set_dir, beatmap_md5).ok_or_else(|| {
         anyhow!(

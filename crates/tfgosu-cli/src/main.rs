@@ -1112,7 +1112,9 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 "cs": sess.beatmap.difficulty.cs,
                 "od": sess.beatmap.difficulty.od,
                 "hp": sess.beatmap.difficulty.hp,
-                "has_video": !sess.beatmap.video_file.is_empty(),
+                "has_video": osu_renderer_core::beatmap::resolve_asset_path(
+                    &sess.beatmap_dir, &sess.beatmap.video_file
+                ).is_some(),
             },
             "stats": {
                 "pp": sess.sim.final_stats.pp,

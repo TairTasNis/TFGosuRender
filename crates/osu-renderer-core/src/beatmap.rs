@@ -19,6 +19,64 @@ pub const PREEMPT_MID: f64 = 1200.0;
 pub const PREEMPT_MIN: f64 = 450.0;
 pub const STACK_DISTANCE: f32 = 3.0;
 pub const MISS_WINDOW: f64 = 400.0;
+pub const VIDEO_EXTENSIONS: &[&str] = &[".mp4", ".mov", ".avi", ".flv", ".mpg", ".wmv", ".m4v"];
+
+pub fn is_supported_video_extension(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    VIDEO_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Resolves a beatmap-relative asset path with case-insensitive filename fallback.
+pub fn resolve_asset_path(beatmap_dir: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let clean = rel.replace('\\', "/");
+    let relative = Path::new(&clean);
+    if relative.components().any(|component| {
+        !matches!(component, std::path::Component::Normal(_) | std::path::Component::CurDir)
+    }) {
+        return None;
+    }
+    let direct = beatmap_dir.join(relative);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let nested = relative.components().try_fold(beatmap_dir.to_path_buf(), |dir, part| {
+        let name = part.as_os_str();
+        let exact = dir.join(name);
+        if exact.exists() {
+            return Some(exact);
+        }
+        std::fs::read_dir(dir).ok()?.flatten()
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(name))
+            .map(|entry| entry.path())
+    });
+    nested.filter(|path| path.is_file()).or_else(|| {
+        let filename = relative.file_name()?;
+        std::fs::read_dir(beatmap_dir).ok()?.flatten()
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(filename) && entry.path().is_file())
+            .map(|entry| entry.path())
+    })
+}
+
+pub fn inverse_difficulty_range(val: f64, min: f64, mid: f64, max: f64) -> f64 {
+    if min > max {
+        if val < mid {
+            5.0 + (mid - val) * 5.0 / (mid - max)
+        } else if val > mid {
+            5.0 - (val - mid) * 5.0 / (min - mid)
+        } else {
+            5.0
+        }
+    } else if val > mid {
+        5.0 + (val - mid) * 5.0 / (max - mid)
+    } else if val < mid {
+        5.0 - (mid - val) * 5.0 / (mid - min)
+    } else {
+        5.0
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct HitWindows {
@@ -77,6 +135,21 @@ pub struct EffectiveDifficulty {
     pub hit_windows: HitWindows,
 }
 
+impl EffectiveDifficulty {
+    /// Returns `(ar, od)` adjusted for `clock_rate` matching `OsuRuleset.GetAdjustedDisplayDifficulty`.
+    pub fn display_ar_od(&self, clock_rate: f64) -> (f64, f64) {
+        let rate = clock_rate.max(0.05);
+        if (rate - 1.0).abs() <= 1e-4 {
+            return (self.ar as f64, self.od as f64);
+        }
+        let preempt = difficulty_range(self.ar as f64, PREEMPT_MAX, PREEMPT_MID, PREEMPT_MIN) / rate;
+        let eff_ar = inverse_difficulty_range(preempt, PREEMPT_MAX, PREEMPT_MID, PREEMPT_MIN);
+        let great = difficulty_range(self.od as f64, 80.0, 50.0, 20.0) / rate;
+        let eff_od = inverse_difficulty_range(great, 80.0, 50.0, 20.0);
+        (eff_ar, eff_od)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SliderTickData {
     pub start_time: f64,
@@ -109,6 +182,7 @@ pub struct SliderData {
     pub repeats: Vec<SliderRepeatData>,
     pub tail_time: f64,
     pub tail_pos: Vec2,
+    pub head_time_fade_in: f64,
     pub head_samples: Vec<HitSampleInfo>,
     pub tail_samples: Vec<HitSampleInfo>,
     pub sliding_samples: Vec<HitSampleInfo>,
@@ -250,6 +324,7 @@ pub struct ProcessedBeatmap {
     pub beatmap_set_id: i32,
     pub audio_file: String,
     pub audio_lead_in: f64,
+    pub samples_match_playback_rate: bool,
     pub background_file: String,
     pub video_file: String,
     pub video_offset_ms: f64,
@@ -437,7 +512,31 @@ fn build_kiai_intervals(effect_points: &[EffectPoint], end_time: f64) -> Vec<(f6
     intervals
 }
 
-fn parse_beatmap_video_event(bytes: &[u8]) -> (String, f64) {
+fn parse_csv_event_fields(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        } else if !in_quotes && ch == ',' {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+pub(crate) fn parse_beatmap_video_event(bytes: &[u8]) -> (String, f64) {
     let text = String::from_utf8_lossy(bytes);
     let mut in_events = false;
     for raw_line in text.lines() {
@@ -452,17 +551,20 @@ fn parse_beatmap_video_event(bytes: &[u8]) -> (String, f64) {
         if !in_events {
             continue;
         }
-        let parts: Vec<&str> = line.split(',').collect();
+        let parts = parse_csv_event_fields(line);
         if parts.len() >= 3 {
             let kind = parts[0].trim();
             if kind.eq_ignore_ascii_case("Video") || kind == "1" {
-                let offset = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+                let Ok(offset) = parts[1].parse::<i32>() else {
+                    continue;
+                };
                 let file = parts[2]
                     .trim()
                     .trim_matches('"')
+                    .replace("\\\\", "/")
                     .replace('\\', "/");
-                if !file.is_empty() {
-                    return (file, offset);
+                if !file.is_empty() && is_supported_video_extension(&file) {
+                    return (file, f64::from(offset));
                 }
             }
         }
@@ -470,10 +572,56 @@ fn parse_beatmap_video_event(bytes: &[u8]) -> (String, f64) {
     (String::new(), 0.0)
 }
 
+pub(crate) fn parse_storyboard_video_event(dir: &Path) -> (String, f64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (String::new(), 0.0);
+    };
+    let mut osb_files: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("osb"))
+        })
+        .collect();
+    osb_files.sort();
+    let mut first_declared = (String::new(), 0.0);
+    for osb_path in osb_files {
+        if let Ok(bytes) = std::fs::read(&osb_path) {
+            let (file, offset) = parse_beatmap_video_event(&bytes);
+            if resolve_asset_path(dir, &file).is_some() {
+                return (file, offset);
+            }
+            if first_declared.0.is_empty() && !file.is_empty() {
+                first_declared = (file, offset);
+            }
+        }
+    }
+    first_declared
+}
+
+pub(crate) fn prefer_available_video(dir: &Path, declared: (String, f64)) -> (String, f64) {
+    if resolve_asset_path(dir, &declared.0).is_none() {
+        let storyboard = parse_storyboard_video_event(dir);
+        if declared.0.is_empty() || resolve_asset_path(dir, &storyboard.0).is_some() {
+            return storyboard;
+        }
+    }
+    declared
+}
+
 impl ProcessedBeatmap {
     pub fn from_osu_file(path: impl AsRef<Path>, mods: &ParsedMods) -> Result<Self> {
-        let bytes = std::fs::read(path.as_ref())?;
-        Self::from_osu_bytes(&bytes, mods)
+        let path_ref = path.as_ref();
+        let bytes = std::fs::read(path_ref)?;
+        let mut parsed = Self::from_osu_bytes(&bytes, mods)?;
+        if let Some(dir) = path_ref.parent() {
+            (parsed.video_file, parsed.video_offset_ms) =
+                prefer_available_video(dir, (parsed.video_file, parsed.video_offset_ms));
+        }
+        Ok(parsed)
     }
 
     pub fn from_osu_bytes(bytes: &[u8], mods: &ParsedMods) -> Result<Self> {
@@ -759,6 +907,7 @@ impl ProcessedBeatmap {
                             repeats,
                             tail_time,
                             tail_pos: tail_rel,
+                            head_time_fade_in: time_fade_in,
                             head_samples,
                             tail_samples,
                             sliding_samples,
@@ -890,6 +1039,7 @@ impl ProcessedBeatmap {
             beatmap_set_id: map.beatmap_set_id,
             audio_file: map.audio_file,
             audio_lead_in: map.audio_lead_in,
+            samples_match_playback_rate: map.samples_match_playback_rate,
             background_file: map.background_file,
             video_file,
             video_offset_ms,

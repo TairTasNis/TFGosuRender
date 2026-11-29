@@ -183,8 +183,10 @@ pub struct BeatmapSummaryDto {
     pub version: String,
     pub creator: String,
     pub ar: f32,
+    pub effective_ar: f32,
     pub cs: f32,
     pub od: f32,
+    pub effective_od: f32,
     pub hp: f32,
     pub objects_count: usize,
     pub gameplay_start_ms: f64,
@@ -427,30 +429,10 @@ fn prepare_session_blocking(
     let sim = simulate_replay(&bm, &replay);
     let suggested = build_suggested_output(&output_dir, &replay, &bm);
     let bg_url = load_bg_data_url(&resolved.beatmap_dir, &bm.background_file);
-    let has_video = !bm.video_file.is_empty() && {
-        let vp = resolved.beatmap_dir.join(bm.video_file.replace('\\', "/"));
-        if vp.is_file() {
-            true
-        } else {
-            let fname = Path::new(&bm.video_file)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            fname.is_some_and(|target| {
-                std::fs::read_dir(&resolved.beatmap_dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|e| {
-                        e.path().is_file()
-                            && e.file_name()
-                                .to_str()
-                                .is_some_and(|n| n.to_ascii_lowercase() == target)
-                    })
-            })
-        }
-    };
+    let has_video = !bm.video_file.is_empty()
+        && osu_renderer_core::beatmap::resolve_asset_path(&resolved.beatmap_dir, &bm.video_file).is_some();
+
+    let (eff_ar, eff_od) = bm.difficulty.display_ar_od(replay.mods.clock_rate);
 
     let payload = PreparedSessionPayload {
         replay: ReplaySummaryDto {
@@ -480,8 +462,10 @@ fn prepare_session_blocking(
             version: bm.version.clone(),
             creator: bm.creator.clone(),
             ar: bm.difficulty.ar,
+            effective_ar: eff_ar as f32,
             cs: bm.difficulty.cs,
             od: bm.difficulty.od,
+            effective_od: eff_od as f32,
             hp: bm.difficulty.hp,
             objects_count: bm.objects.len(),
             gameplay_start_ms: bm.gameplay_start_time(),

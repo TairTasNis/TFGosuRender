@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/osu-renderer-core",
+    "crates/tfgosu-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["TFGosu"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

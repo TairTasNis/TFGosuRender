@@ -1,8 +1,9 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { FolderPlus, Layers, Palette, Sparkles, Upload } from 'lucide-react';
-import type { SkinListEntry, SkinSummary } from '../types';
+import type { GameMode, SkinListEntry, SkinSummary } from '../types';
 
 interface SkinPanelProps {
+  activeMode?: GameMode;
   skins: SkinListEntry[];
   selectedSkinPath: string;
   skinSummary: SkinSummary | null;
@@ -13,6 +14,7 @@ interface SkinPanelProps {
 }
 
 export function SkinPanel({
+  activeMode = 'osu',
   skins,
   selectedSkinPath,
   skinSummary,
@@ -69,12 +71,19 @@ export function SkinPanel({
         {skins.map((s) => (
           <option key={s.path} value={s.path}>
             {s.is_default ? '★ По умолчанию: ' : ''}
-            {s.name} ({s.is_osk ? '.osk' : 'папка'})
+            {s.name}
+            {s.path.startsWith('<builtin-') ? '' : s.is_osk ? ' (.osk)' : ' (папка)'}
           </option>
         ))}
         {skins.every((s) => s.path.toLowerCase() !== selectedSkinPath.toLowerCase()) &&
           selectedSkinPath && <option value={selectedSkinPath}>{selectedSkinPath}</option>}
       </select>
+
+      {activeMode === 'mania' && (
+        <div className="hint" style={{ fontSize: 11 }}>
+          Недостающие элементы скина для osu!mania автоматически берутся из дефолтного скина osu!lazer.
+        </div>
+      )}
 
       {skinSummary && (
         <div className="skin-meta-grid">

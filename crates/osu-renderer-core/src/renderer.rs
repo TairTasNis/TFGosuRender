@@ -1,5 +1,8 @@
 use crate::audio::{AudioRenderOptions, mix_replay_audio_to_wav};
-use crate::beatmap::{OsuHitObject, OsuObjectKind, ProcessedBeatmap, resolve_asset_path};
+use crate::beatmap::{
+    ManiaBeatmapData, ManiaObjectKind, OsuHitObject, OsuObjectKind, ProcessedBeatmap,
+    resolve_asset_path,
+};
 use crate::encoder::{FrameChannelClosed, VideoEncoderKind, VideoEncoderPipe};
 use crate::gpu::{
     AtlasRegion, GpuContext, SliderUniform, SliderVertex, SpriteInstance, build_slider_mesh,
@@ -7,11 +10,12 @@ use crate::gpu::{
 };
 use crate::replay::ParsedReplay;
 use crate::simulation::{
-    ComboBadge, HudSnapshot, JudgementEvent, JudgementKind, ObjectOutcome, SimulationResult,
-    hud_state_at,
+    ComboBadge, HudSnapshot, JudgementEvent, JudgementKind, ManiaObjectOutcome, ObjectOutcome,
+    SimulationResult, hud_state_at,
 };
 use crate::skin::{
-    SerialisedDrawableInfo, SkinPackage, VIRTUAL_HEIGHT, anchor_fractions,
+    ManiaSkinConfig, STABLE_MAGIC_SCALE_FACTOR, SerialisedDrawableInfo, SkinPackage,
+    VIRTUAL_HEIGHT, anchor_fractions, argon_mania_column_colour,
 };
 use crate::storyboard::{StoryboardDraw, StoryboardTextures};
 use anyhow::{Result, bail};
@@ -32,6 +36,30 @@ fn default_true() -> bool {
 
 fn default_ssaa() -> u32 {
     2
+}
+
+fn default_mania_scroll_speed() -> f32 {
+    24.0
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManiaScrollDirection {
+    #[default]
+    SkinDefault,
+    Down,
+    Up,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManiaJudgementVisibility {
+    #[default]
+    SkinDefault,
+    ShowAll,
+    HideMaxOnly,
+    #[serde(rename = "hide_max_and_300")]
+    HideMaxAnd300,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +88,22 @@ pub struct RenderConfig {
     pub end_screen_seconds: f64,
     pub encoder: VideoEncoderKind,
     pub video_cq: u32,
+    #[serde(default = "default_mania_scroll_speed")]
+    pub mania_scroll_speed: f32,
+    #[serde(default = "default_true")]
+    pub mania_auto_scroll_speed: bool,
+    #[serde(default)]
+    pub mania_scroll_direction: ManiaScrollDirection,
+    #[serde(default)]
+    pub mania_constant_speed: bool,
+    #[serde(default = "default_true")]
+    pub mania_show_barlines: bool,
+    #[serde(default)]
+    pub mania_judgement_visibility: ManiaJudgementVisibility,
+    #[serde(default)]
+    pub mania_timing_based_note_colouring: bool,
+    #[serde(default)]
+    pub mania_stage_offset_x: f32,
 }
 
 impl Default for RenderConfig {
@@ -86,6 +130,14 @@ impl Default for RenderConfig {
             end_screen_seconds: 5.0,
             encoder: VideoEncoderKind::Auto,
             video_cq: 16,
+            mania_scroll_speed: 24.0,
+            mania_auto_scroll_speed: true,
+            mania_scroll_direction: ManiaScrollDirection::SkinDefault,
+            mania_constant_speed: false,
+            mania_show_barlines: true,
+            mania_judgement_visibility: ManiaJudgementVisibility::SkinDefault,
+            mania_timing_based_note_colouring: false,
+            mania_stage_offset_x: 0.0,
         }
     }
 }
@@ -173,6 +225,36 @@ impl FontAtlasSet {
     }
 }
 
+struct ManiaColumnGpuAssets {
+    key_up: Option<AnimRegion>,
+    key_down: Option<AnimRegion>,
+    note: Option<AnimRegion>,
+    hold_head: Option<AnimRegion>,
+    hold_body: Option<AnimRegion>,
+    hold_tail: Option<AnimRegion>,
+    lighting_n: Option<AnimRegion>,
+    lighting_l: Option<AnimRegion>,
+}
+
+struct ManiaGpuAssets {
+    columns: Vec<ManiaColumnGpuAssets>,
+    stage_left: Option<AtlasRegion>,
+    stage_right: Option<AtlasRegion>,
+    stage_bottom: Option<AtlasRegion>,
+    stage_hint: Option<AtlasRegion>,
+    stage_light: Option<AnimRegion>,
+    hit300g: Option<AnimRegion>,
+    hit300: Option<AnimRegion>,
+    hit200: Option<AnimRegion>,
+    hit100: Option<AnimRegion>,
+    hit50: Option<AnimRegion>,
+    hit0: Option<AnimRegion>,
+    default_hit300g: Option<AnimRegion>,
+    default_hit300: Option<AnimRegion>,
+    hit300g_visually_empty: bool,
+    hit300_visually_empty: bool,
+}
+
 struct SkinGpuAssets {
     background: Option<AtlasRegion>,
     hitcircle: Option<AtlasRegion>,
@@ -258,6 +340,7 @@ struct SkinGpuAssets {
     font_score: FontAtlasSet,
     font_combo: FontAtlasSet,
     font_scoreentry: FontAtlasSet,
+    mania: Option<ManiaGpuAssets>,
     is_argon: bool,
 }
 
@@ -578,8 +661,239 @@ fn load_font_set(
     }
 }
 
+fn seq_is_visually_empty(seq: &crate::skin::TextureSequence) -> bool {
+    seq.frames
+        .iter()
+        .all(|f| f.rgba.chunks_exact(4).all(|px| px[3] <= 2))
+}
+
+fn upload_seq_frames(
+    gpu: &mut GpuContext,
+    seq: crate::skin::TextureSequence,
+    override_frame_ms: Option<f64>,
+) -> Option<AnimRegion> {
+    let mut frames = Vec::with_capacity(seq.frames.len());
+    let n = seq.frames.len();
+    for f in seq.frames {
+        if let Ok(reg) = gpu
+            .atlas
+            .upload_rgba(&gpu.queue, f.width, f.height, f.scale_adjust, &f.rgba)
+        {
+            frames.push(reg);
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let frame_duration_ms = override_frame_ms.unwrap_or(seq.frame_duration_ms);
+    let _ = n;
+    Some(AnimRegion {
+        frames,
+        frame_duration_ms,
+    })
+}
+
+impl ManiaGpuAssets {
+    fn load(gpu: &mut GpuContext, skin: &SkinPackage, mania: &ManiaBeatmapData) -> Self {
+        let total_cols = mania.total_columns.max(1);
+        let mcfg = skin.mania_config(total_cols);
+        let mania_max = Some((512.0, 1024.0));
+        let hit_max = Some((480.0, 360.0));
+
+        let upload_mania_anim =
+            |gpu: &mut GpuContext, name: &str, max_disp: Option<(f32, f32)>, frame_ms: Option<f64>| {
+                let seq = skin.get_animation(name, "-", true, max_disp)?;
+                upload_seq_frames(gpu, seq, frame_ms)
+            };
+
+        let upload_explosion_anim = |gpu: &mut GpuContext, name: &str| -> Option<AnimRegion> {
+            let seq = skin.get_animation(name, "-", false, mania_max)?;
+            let f_ms = if seq.frames.len() > 1 {
+                (170.0 / seq.frames.len() as f64).max(1000.0 / 60.0)
+            } else {
+                1000.0 / 60.0
+            };
+            upload_seq_frames(gpu, seq, Some(f_ms))
+        };
+
+        let mut columns = Vec::with_capacity(total_cols);
+        let mut global_col = 0usize;
+        for stage in &mania.stages {
+            let scols = stage.columns.max(1);
+            let scfg = if mania.stages.len() > 1 {
+                skin.mania_config(scols)
+            } else {
+                mcfg.clone()
+            };
+            for c_in_stage in 0..scols {
+                if global_col >= total_cols {
+                    break;
+                }
+                let suffix = ManiaSkinConfig::fallback_column_suffix(c_in_stage, scols);
+                let key_up_name = scfg
+                    .image_lookups
+                    .get(&format!("KeyImage{c_in_stage}"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("mania-key{suffix}"));
+                let key_down_name = scfg
+                    .image_lookups
+                    .get(&format!("KeyImage{c_in_stage}D"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("mania-key{suffix}D"));
+                let note_name = scfg
+                    .image_lookups
+                    .get(&format!("NoteImage{c_in_stage}"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("mania-note{suffix}"));
+                let head_name = scfg
+                    .image_lookups
+                    .get(&format!("NoteImage{c_in_stage}H"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("mania-note{suffix}H"));
+                let body_name = scfg
+                    .image_lookups
+                    .get(&format!("NoteImage{c_in_stage}L"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("mania-note{suffix}L"));
+                let tail_explicit = scfg
+                    .image_lookups
+                    .get(&format!("NoteImage{c_in_stage}T"))
+                    .cloned();
+
+                let light_n_name = scfg
+                    .image_lookups
+                    .get("LightingN")
+                    .cloned()
+                    .unwrap_or_else(|| "lightingN".to_string());
+                let light_l_name = scfg
+                    .image_lookups
+                    .get("LightingL")
+                    .cloned()
+                    .unwrap_or_else(|| "lightingL".to_string());
+
+                let key_up = upload_mania_anim(gpu, &key_up_name, mania_max, None);
+                let key_down = upload_mania_anim(gpu, &key_down_name, mania_max, None);
+                let note = upload_mania_anim(gpu, &note_name, mania_max, None);
+                let hold_head = upload_mania_anim(gpu, &head_name, mania_max, None)
+                    .or_else(|| upload_mania_anim(gpu, &note_name, mania_max, None));
+                // Do not crop hold_body (`None` max_disp) so vertical stretch stays crisp
+                let hold_body = upload_mania_anim(gpu, &body_name, None, Some(30.0));
+                let hold_tail = tail_explicit
+                    .as_deref()
+                    .and_then(|tn| upload_mania_anim(gpu, tn, mania_max, None))
+                    .or_else(|| upload_mania_anim(gpu, &format!("mania-note{suffix}T"), mania_max, None))
+                    .or_else(|| upload_mania_anim(gpu, &head_name, mania_max, None))
+                    .or_else(|| upload_mania_anim(gpu, &note_name, mania_max, None));
+
+                let lighting_n = upload_explosion_anim(gpu, &light_n_name);
+                let lighting_l = upload_explosion_anim(gpu, &light_l_name);
+
+                columns.push(ManiaColumnGpuAssets {
+                    key_up,
+                    key_down,
+                    note,
+                    hold_head,
+                    hold_body,
+                    hold_tail,
+                    lighting_n,
+                    lighting_l,
+                });
+                global_col += 1;
+            }
+        }
+
+        let stage_left = upload_tex(
+            gpu,
+            skin,
+            mcfg.image_or("StageLeft", "mania-stage-left"),
+            Some((256.0, 1024.0)),
+        );
+        let stage_right = upload_tex(
+            gpu,
+            skin,
+            mcfg.image_or("StageRight", "mania-stage-right"),
+            Some((256.0, 1024.0)),
+        );
+        let stage_bottom = mcfg
+            .image_lookups
+            .get("StageBottom")
+            .and_then(|s| upload_tex(gpu, skin, s, Some((1024.0, 256.0))))
+            .or_else(|| upload_tex(gpu, skin, "mania-stage-bottom", Some((1024.0, 256.0))));
+        let stage_hint = upload_tex(
+            gpu,
+            skin,
+            mcfg.image_or("StageHint", "mania-stage-hint"),
+            Some((1024.0, 256.0)),
+        );
+        let stage_light_fps_ms = 1000.0 / (mcfg.light_frame_per_second.max(1) as f64);
+        let stage_light = upload_mania_anim(
+            gpu,
+            mcfg.image_or("StageLight", "mania-stage-light"),
+            Some((256.0, 1024.0)),
+            Some(stage_light_fps_ms),
+        );
+
+        let hit_frame_ms = Some(1000.0 / 20.0);
+        let load_hit_with_empty_flag = |gpu: &mut GpuContext, key: &str, def: &str| {
+            let name = mcfg.image_or(key, def);
+            if let Some(seq) = skin.get_animation(name, "-", true, hit_max) {
+                let empty = seq_is_visually_empty(&seq);
+                (upload_seq_frames(gpu, seq, hit_frame_ms), empty)
+            } else {
+                (None, true)
+            }
+        };
+
+        let (hit300g, hit300g_visually_empty) =
+            load_hit_with_empty_flag(gpu, "Hit300g", "mania-hit300g");
+        let (hit300, hit300_visually_empty) =
+            load_hit_with_empty_flag(gpu, "Hit300", "mania-hit300");
+        let (hit200, _) = load_hit_with_empty_flag(gpu, "Hit200", "mania-hit200");
+        let (hit100, _) = load_hit_with_empty_flag(gpu, "Hit100", "mania-hit100");
+        let (hit50, _) = load_hit_with_empty_flag(gpu, "Hit50", "mania-hit50");
+        let (hit0, _) = load_hit_with_empty_flag(gpu, "Hit0", "mania-hit0");
+
+        let (default_hit300g, default_hit300) = if hit300g_visually_empty || hit300_visually_empty {
+            let classic = SkinPackage::builtin_classic();
+            let d300g = classic
+                .get_animation("mania-hit300g", "-", true, hit_max)
+                .and_then(|s| upload_seq_frames(gpu, s, hit_frame_ms));
+            let d300 = classic
+                .get_animation("mania-hit300", "-", true, hit_max)
+                .and_then(|s| upload_seq_frames(gpu, s, hit_frame_ms));
+            (d300g, d300)
+        } else {
+            (None, None)
+        };
+
+        Self {
+            columns,
+            stage_left,
+            stage_right,
+            stage_bottom,
+            stage_hint,
+            stage_light,
+            hit300g,
+            hit300,
+            hit200,
+            hit100,
+            hit50,
+            hit0,
+            default_hit300g,
+            default_hit300,
+            hit300g_visually_empty,
+            hit300_visually_empty,
+        }
+    }
+}
+
 impl SkinGpuAssets {
-    fn load(gpu: &mut GpuContext, skin: &SkinPackage, beatmap_bg_path: Option<&Path>) -> Self {
+    fn load(
+        gpu: &mut GpuContext,
+        skin: &SkinPackage,
+        beatmap_bg_path: Option<&Path>,
+        mania_map: Option<&ManiaBeatmapData>,
+    ) -> Self {
         let background = beatmap_bg_path.and_then(|p| {
             let bytes = std::fs::read(p).ok()?;
             let img = image::load_from_memory(&bytes).ok()?;
@@ -622,6 +936,19 @@ impl SkinGpuAssets {
             ("RX", "selection-mod-relax"),
             ("AP", "selection-mod-relax2"),
             ("SV2", "selection-mod-scorev2"),
+            ("FI", "selection-mod-fadein"),
+            ("MR", "selection-mod-mirror"),
+            ("RD", "selection-mod-random"),
+            ("DS", "selection-mod-keycoop"),
+            ("1K", "selection-mod-key1"),
+            ("2K", "selection-mod-key2"),
+            ("3K", "selection-mod-key3"),
+            ("4K", "selection-mod-key4"),
+            ("5K", "selection-mod-key5"),
+            ("6K", "selection-mod-key6"),
+            ("7K", "selection-mod-key7"),
+            ("8K", "selection-mod-key8"),
+            ("9K", "selection-mod-key9"),
         ];
         for (acr, spr) in mod_map {
             if let Some(reg) = upload_tex(gpu, skin, spr, Some((160.0, 160.0))) {
@@ -630,7 +957,11 @@ impl SkinGpuAssets {
         }
 
         let mut custom_sprites = HashMap::new();
-        for comp in &skin.main_hud_components {
+        for comp in skin
+            .main_hud_components
+            .iter()
+            .chain(skin.mania_hud_components.iter().flatten())
+        {
             if comp.short_type() == "SkinnableSprite" {
                 if let Some(sname) = comp.settings.get("sprite_name").and_then(|v| v.as_str()) {
                     if !custom_sprites.contains_key(sname) {
@@ -765,6 +1096,7 @@ impl SkinGpuAssets {
             font_score,
             font_combo,
             font_scoreentry,
+            mania: mania_map.map(|m| ManiaGpuAssets::load(gpu, skin, m)),
             is_argon: skin.is_argon,
         }
     }
@@ -849,6 +1181,8 @@ struct FrameStateTracker {
     combo_pop_start_ms: f64,
     combo_pop_val: u32,
     combo_prev_val: u32,
+    combo_break_start_ms: f64,
+    combo_break_val: u32,
     last_comboburst_milestone: u32,
     comboburst_start_ms: f64,
     comboburst_side_right: bool,
@@ -871,6 +1205,8 @@ impl FrameStateTracker {
             combo_pop_start_ms: -1e9,
             combo_pop_val: 0,
             combo_prev_val: 0,
+            combo_break_start_ms: -1e9,
+            combo_break_val: 0,
             last_comboburst_milestone: 0,
             comboburst_start_ms: -1e9,
             comboburst_side_right: false,
@@ -973,6 +1309,9 @@ impl FrameStateTracker {
             self.combo_pop_start_ms = time_ms;
             self.combo_prev_val = self.last_combo;
             self.combo_pop_val = hud.combo;
+        } else if hud.combo == 0 && self.last_combo > 0 {
+            self.combo_break_start_ms = time_ms;
+            self.combo_break_val = self.last_combo;
         }
         if hud.combo >= 50 && (hud.combo / 50) > self.last_comboburst_milestone {
             self.last_comboburst_milestone = hud.combo / 50;
@@ -1348,7 +1687,7 @@ impl ReplayRenderer {
     ) -> Result<Self> {
         let mut gpu = GpuContext::new(cfg.width, cfg.height, cfg.ssaa_scale)?;
         let bg_path = resolve_asset_path(beatmap_dir, &beatmap.background_file);
-        let assets = SkinGpuAssets::load(&mut gpu, skin, bg_path.as_deref());
+        let assets = SkinGpuAssets::load(&mut gpu, skin, bg_path.as_deref(), beatmap.mania.as_ref());
 
         let combo_colours =
             if !cfg.ignore_beatmap_combo_colours && !beatmap.custom_combo_colors.is_empty() {
@@ -1877,7 +2216,22 @@ impl ReplayRenderer {
         let mut sliders_to_draw: Vec<SliderDrawCmd> = Vec::new();
         let mut approach_to_draw: Vec<SpriteInstance> = Vec::new();
 
-        if gameplay_alpha > 0.005 {
+        if gameplay_alpha > 0.005 && beatmap.mode == 3 {
+            self.push_mania_gameplay(
+                &mut normal_fg,
+                &mut add_fg,
+                beatmap,
+                replay,
+                sim,
+                skin,
+                cfg,
+                time_ms,
+                clock_rate,
+                v_w,
+                v_scale,
+                gameplay_alpha,
+            );
+        } else if gameplay_alpha > 0.005 {
             // Follow points
             for idx in self.follow_point_visibility.candidates(time_ms) {
                 let fp = &beatmap.follow_points[idx];
@@ -2078,7 +2432,7 @@ impl ReplayRenderer {
                             if body_alpha > 0.005 && snake_end > 0.001 {
                                 let is_argon_body = self.assets.is_argon
                                     && skin.ini.slider_track_override.is_none()
-                                    && !skin.has_texture("hitcircle");
+                                    && !skin.has_own_texture("hitcircle");
                                 let (border, outer, inner) = if is_argon_body {
                                     let b = [combo_col[0], combo_col[1], combo_col[2], 1.0];
                                     let fill = [combo_col[0], combo_col[1], combo_col[2], 0.9];
@@ -2725,8 +3079,8 @@ impl ReplayRenderer {
             );
         }
 
-        // 6. Gameplay Cursor + Trail + Ripples + Smoke (hide softly during end screen)
-        if gameplay_alpha > 0.005 {
+        // 6. Gameplay Cursor + Trail + Ripples + Smoke (hide softly during end screen; standard mode only)
+        if gameplay_alpha > 0.005 && beatmap.mode == 0 {
             let (cur_pf, cur_btns) = interpolate_cursor_pf(&sim.frames, time_ms);
             let cur_px = pf_origin_px + cur_pf * pf_scale_px;
             let c_scale = cfg.cursor_size * v_scale * tracker.cursor_expand_scale;
@@ -3719,7 +4073,17 @@ impl ReplayRenderer {
             }
         }
 
-        for comp in &skin.main_hud_components {
+        let mania_hud_list = if beatmap.mode == 3 {
+            let cols = beatmap.mania.as_ref().map(|m| m.total_columns).unwrap_or(4);
+            Some(skin.effective_mania_hud_components(cols))
+        } else {
+            None
+        };
+        let hud_components: &[SerialisedDrawableInfo] = mania_hud_list
+            .as_deref()
+            .unwrap_or(&skin.main_hud_components);
+
+        for comp in hud_components {
             if comp.scale.x.abs() < 1e-4 || comp.scale.y.abs() < 1e-4 {
                 continue;
             }
@@ -3740,14 +4104,38 @@ impl ReplayRenderer {
             {
                 continue;
             }
-            if matches!(stype, "LegacyKeyCounterDisplay" | "ArgonKeyCounterDisplay") && !cfg.show_key_counter {
+            if matches!(
+                stype,
+                "LegacyKeyCounterDisplay" | "ArgonKeyCounterDisplay" | "DefaultKeyCounterDisplay"
+            ) && !cfg.show_key_counter
+            {
                 continue;
             }
             if stype == "SpectatorList" || stype == "DrawableGameplayLeaderboard" {
                 continue; // Not applicable in offline replay export
             }
 
-            let anchor_pos = comp_anchor_px(comp, v_w, v_scale);
+            let mut anchor_pos = comp_anchor_px(comp, v_w, v_scale);
+            // In default Legacy Mania HUD (without custom JSON), LegacyManiaComboCounter flips vertically on Upscroll
+            if stype == "LegacyManiaComboCounter" && beatmap.mode == 3 && !skin.has_custom_hud_json {
+                let cols = beatmap.mania.as_ref().map(|m| m.total_columns).unwrap_or(4);
+                let mcfg = skin.mania_config(cols);
+                let upscroll = match cfg.mania_scroll_direction {
+                    ManiaScrollDirection::SkinDefault => mcfg.upside_down,
+                    ManiaScrollDirection::Down => false,
+                    ManiaScrollDirection::Up => true,
+                };
+                if upscroll {
+                    anchor_pos.y = (VIRTUAL_HEIGHT - comp.position.y) * v_scale;
+                }
+            }
+            // Shift default centered combo/judgements with mania_stage_offset_x when no custom JSON is used
+            if beatmap.mode == 3
+                && !skin.has_custom_hud_json
+                && matches!(stype, "LegacyManiaComboCounter" | "ArgonManiaComboCounter")
+            {
+                anchor_pos.x += cfg.mania_stage_offset_x * v_scale;
+            }
             let (ox, oy) = anchor_fractions(comp.origin);
             let rot = comp.rotation.to_radians();
             let sx = comp.scale.x * v_scale;
@@ -4186,8 +4574,186 @@ impl ReplayRenderer {
                         );
                     }
                 }
-                "ArgonKeyCounterDisplay" => {
-                    self.push_argon_key_counter(normal, anchor_pos, [ox, oy], sx.abs(), sy.abs(), time_ms, sim, hud, alpha);
+                "ArgonKeyCounterDisplay" | "DefaultKeyCounterDisplay" => {
+                    self.push_argon_key_counter(
+                        normal,
+                        anchor_pos,
+                        [ox, oy],
+                        sx.abs(),
+                        sy.abs(),
+                        time_ms,
+                        beatmap,
+                        sim,
+                        hud,
+                        alpha,
+                    );
+                }
+                "LegacyManiaComboCounter" => {
+                    let c = hud.combo;
+                    let pop_dt = real_time_ms - tracker.combo_pop_start_ms;
+                    let break_dt = real_time_ms - tracker.combo_break_start_ms;
+                    if c > 0 {
+                        let text = c.to_string();
+                        let vert_bounce = if pop_dt >= 0.0 && pop_dt <= 300.0 {
+                            let p = ease_out_quad((pop_dt / 300.0) as f32);
+                            1.4 - 0.4 * p
+                        } else {
+                            1.0
+                        };
+                        if self.assets.font_combo.has_digits() {
+                            push_font_string_xy(
+                                normal,
+                                &self.assets.font_combo,
+                                &text,
+                                anchor_pos,
+                                [sx * 0.96, sy * 0.96 * vert_bounce],
+                                [ox, oy],
+                                rot,
+                                [1.0, 1.0, 1.0, alpha],
+                                None,
+                            );
+                            if pop_dt >= 0.0 && pop_dt <= 100.0 {
+                                let p = (pop_dt / 100.0) as f32;
+                                let pop_sc = 1.4 - 0.4 * p;
+                                push_font_string_xy(
+                                    add,
+                                    &self.assets.font_combo,
+                                    &text,
+                                    anchor_pos,
+                                    [sx * 0.96 * pop_sc, sy * 0.96 * pop_sc],
+                                    [ox, oy],
+                                    rot,
+                                    [1.0, 1.0, 1.0, 0.5 * (1.0 - p) * alpha],
+                                    None,
+                                );
+                            }
+                        } else {
+                            self.gpu.atlas.push_text_instances(
+                                &self.gpu.queue,
+                                normal,
+                                &text,
+                                anchor_pos.to_array(),
+                                44.0 * sy.abs() * vert_bounce,
+                                ox,
+                                oy,
+                                [1.0, 1.0, 1.0, alpha],
+                            );
+                        }
+                    } else if break_dt >= 0.0 && break_dt <= 200.0 && tracker.combo_break_val >= 5 {
+                        let p = (break_dt / 200.0) as f32;
+                        let sc = 1.0 + 3.0 * p;
+                        let brk_col = skin
+                            .mania_config(beatmap.mania.as_ref().map(|m| m.total_columns).unwrap_or(4))
+                            .colour_break();
+                        let col = rgba_to_f32(brk_col, (1.0 - p) * alpha);
+                        let text = tracker.combo_break_val.to_string();
+                        if self.assets.font_combo.has_digits() {
+                            push_font_string_xy(
+                                normal,
+                                &self.assets.font_combo,
+                                &text,
+                                anchor_pos,
+                                [sx * 0.96 * sc, sy * 0.96 * sc],
+                                [ox, oy],
+                                rot,
+                                col,
+                                None,
+                            );
+                        }
+                    }
+                }
+                "ArgonManiaComboCounter" => {
+                    let c = hud.combo;
+                    if c > 0 {
+                        let pop_dt = real_time_ms - tracker.combo_pop_start_ms;
+                        let pop_sc = if pop_dt >= 0.0 && pop_dt <= 220.0 {
+                            1.0 + 0.18 * (1.0 - ease_out_quad((pop_dt / 220.0) as f32))
+                        } else {
+                            1.0
+                        };
+                        let text = c.to_string();
+                        let font_px = 46.0 * sy.abs() * pop_sc;
+                        self.gpu.atlas.push_text_instances(
+                            &self.gpu.queue,
+                            normal,
+                            &text,
+                            anchor_pos.to_array(),
+                            font_px,
+                            ox,
+                            oy,
+                            [1.0, 1.0, 1.0, 0.92 * alpha],
+                        );
+                        if comp.settings.get("show_label").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            self.gpu.atlas.push_text_instances(
+                                &self.gpu.queue,
+                                normal,
+                                "COMBO",
+                                [anchor_pos.x, anchor_pos.y - font_px * 0.65],
+                                12.0 * sy.abs(),
+                                ox,
+                                oy,
+                                [0.75, 0.85, 1.0, 0.75 * alpha],
+                            );
+                        }
+                    }
+                }
+                "ColourHitErrorMeter" => {
+                    let max_cnt = comp
+                        .settings
+                        .get("judgement_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20)
+                        .clamp(1, 50) as usize;
+                    let spacing = comp
+                        .settings
+                        .get("judgement_spacing")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(2.0) as f32;
+                    let shape = comp
+                        .settings
+                        .get("judgement_shape")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let dot_sz = 8.0 * sy.abs();
+                    let gap_px = spacing * sy.abs();
+                    let container_h = max_cnt as f32 * dot_sz + (max_cnt.saturating_sub(1) as f32) * gap_px;
+                    let container_w = 16.0 * sx.abs();
+                    let top_y = anchor_pos.y - oy * container_h;
+                    let cx = anchor_pos.x + (0.5 - ox) * container_w;
+
+                    let end_idx = sim.judgement_events.partition_point(|e| e.time <= time_ms);
+                    let mut shown = 0usize;
+                    for jev in sim.judgement_events[..end_idx].iter().rev() {
+                        if !jev.kind.is_scorable_basic() {
+                            continue;
+                        }
+                        let age = time_ms - jev.time;
+                        if age > 8000.0 {
+                            break;
+                        }
+                        let fade = if age > 6000.0 {
+                            (1.0 - ((age - 6000.0) / 2000.0) as f32).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let col = judgement_result_colour(jev.kind, fade * alpha);
+                        let y = top_y + shown as f32 * (dot_sz + gap_px) + dot_sz * 0.5;
+                        normal.push(SpriteInstance {
+                            pos: [cx, y],
+                            size: [dot_sz, dot_sz],
+                            origin: [0.5, 0.5],
+                            rotation: rot,
+                            uv_rect: [2.0 * sy.abs(), 0.0, 2.0 * sy.abs(), 0.0],
+                            color: col,
+                            atlas_layer: 0,
+                            flags: if shape == 0 { 3 } else { 5 },
+                            extra: [0.0; 4],
+                        });
+                        shown += 1;
+                        if shown >= max_cnt {
+                            break;
+                        }
+                    }
                 }
                 "DefaultRankDisplay" | "ArgonScoreRankDisplay" => {
                     let bw = comp.width.unwrap_or(70.0) * sx.abs();
@@ -4223,44 +4789,135 @@ impl ReplayRenderer {
                         [0.08, 0.09, 0.12, alpha],
                     );
                 }
-                "ArgonJudgementCounterDisplay" => {
-                    let (mut c300, mut c100, mut c50, mut cmiss) = (0u32, 0u32, 0u32, 0u32);
-                    for jev in &sim.judgement_events {
-                        if jev.time > time_ms {
-                            break;
+                "ArgonJudgementCounterDisplay" | "JudgementCounterDisplay" => {
+                    let mode_setting = comp.settings.get("mode").and_then(|v| v.as_i64()).unwrap_or(2);
+                    let show_names = comp
+                        .settings
+                        .get("show_judgement_names")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(stype == "JudgementCounterDisplay");
+                    let show_max = comp
+                        .settings
+                        .get("show_max_judgement")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let flow_dir = comp
+                        .settings
+                        .get("flow_direction")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let horizontal = flow_dir == 0;
+
+                    let mut entries: Vec<(&str, u32, [f32; 4])> = Vec::with_capacity(6);
+                    if beatmap.mode == 3 {
+                        if show_max {
+                            entries.push(("PERF", hud.count_geki, judgement_result_colour(JudgementKind::Perfect, alpha)));
                         }
-                        match jev.kind {
-                            JudgementKind::Great => c300 += 1,
-                            JudgementKind::Ok => c100 += 1,
-                            JudgementKind::Meh => c50 += 1,
-                            JudgementKind::Miss => cmiss += 1,
-                            _ => {}
+                        entries.push(("GREAT", hud.count_300, judgement_result_colour(JudgementKind::Great, alpha)));
+                        if mode_setting >= 1 {
+                            entries.push(("GOOD", hud.count_katu, judgement_result_colour(JudgementKind::Good, alpha)));
+                            entries.push(("OK", hud.count_100, judgement_result_colour(JudgementKind::Ok, alpha)));
                         }
+                        if mode_setting >= 2 {
+                            entries.push(("MEH", hud.count_50, judgement_result_colour(JudgementKind::Meh, alpha)));
+                        }
+                        entries.push(("MISS", hud.count_miss, judgement_result_colour(JudgementKind::Miss, alpha)));
+                    } else {
+                        if show_max {
+                            entries.push(("300", hud.count_300, judgement_result_colour(JudgementKind::Great, alpha)));
+                        }
+                        entries.push(("100", hud.count_100, judgement_result_colour(JudgementKind::Ok, alpha)));
+                        if mode_setting >= 1 {
+                            entries.push(("50", hud.count_50, judgement_result_colour(JudgementKind::Meh, alpha)));
+                        }
+                        entries.push(("MISS", hud.count_miss, judgement_result_colour(JudgementKind::Miss, alpha)));
                     }
-                    let items = [
-                        (c300, [0.40, 0.80, 1.0, alpha]),
-                        (c100, [0.55, 0.90, 0.40, alpha]),
-                        (c50, [1.0, 0.80, 0.25, alpha]),
-                        (cmiss, [1.0, 0.35, 0.35, alpha]),
-                    ];
-                    let horizontal = comp.settings.get("flow_direction").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
-                    let step = 28.0 * v_scale;
-                    for (idx, (val, col)) in items.iter().enumerate() {
-                        let p = if horizontal {
-                            [anchor_pos.x + (idx as f32 - (ox * 3.0)) * step * 1.4, anchor_pos.y]
-                        } else {
-                            [anchor_pos.x, anchor_pos.y + (idx as f32 - (oy * 3.0)) * step]
-                        };
-                        self.gpu.atlas.push_text_instances(
-                            &self.gpu.queue,
-                            normal,
-                            &val.to_string(),
-                            p,
-                            18.0 * sy.abs(),
-                            ox,
-                            oy,
-                            *col,
-                        );
+
+                    let n = entries.len().max(1);
+                    if horizontal {
+                        let cell_w = if show_names { 68.0 } else { 44.0 } * sx.abs();
+                        let cell_h = if show_names { 34.0 } else { 22.0 } * sy.abs();
+                        let total_w = n as f32 * cell_w;
+                        let start_x = anchor_pos.x - ox * total_w;
+                        let top_y = anchor_pos.y - oy * cell_h;
+                        for (idx, (lbl, val, col)) in entries.iter().enumerate() {
+                            let cx = start_x + idx as f32 * cell_w + cell_w * 0.5;
+                            if show_names {
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    lbl,
+                                    [cx, top_y + cell_h * 0.24],
+                                    10.5 * sy.abs(),
+                                    0.5,
+                                    0.5,
+                                    [col[0], col[1], col[2], 0.80 * alpha],
+                                );
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    &val.to_string(),
+                                    [cx, top_y + cell_h * 0.72],
+                                    16.5 * sy.abs(),
+                                    0.5,
+                                    0.5,
+                                    *col,
+                                );
+                            } else {
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    &val.to_string(),
+                                    [cx, top_y + cell_h * 0.5],
+                                    17.5 * sy.abs(),
+                                    0.5,
+                                    0.5,
+                                    *col,
+                                );
+                            }
+                        }
+                    } else {
+                        let row_h = 24.0 * sy.abs();
+                        let row_w = if show_names { 104.0 } else { 48.0 } * sx.abs();
+                        let total_h = n as f32 * row_h;
+                        let left_x = anchor_pos.x - ox * row_w;
+                        let top_y = anchor_pos.y - oy * total_h;
+                        for (idx, (lbl, val, col)) in entries.iter().enumerate() {
+                            let cy = top_y + idx as f32 * row_h + row_h * 0.5;
+                            if show_names {
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    lbl,
+                                    [left_x + 4.0 * sx.abs(), cy],
+                                    11.5 * sy.abs(),
+                                    0.0,
+                                    0.5,
+                                    [col[0], col[1], col[2], 0.85 * alpha],
+                                );
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    &val.to_string(),
+                                    [left_x + row_w - 4.0 * sx.abs(), cy],
+                                    16.0 * sy.abs(),
+                                    1.0,
+                                    0.5,
+                                    [1.0, 1.0, 1.0, 0.95 * alpha],
+                                );
+                            } else {
+                                self.gpu.atlas.push_text_instances(
+                                    &self.gpu.queue,
+                                    normal,
+                                    &val.to_string(),
+                                    [left_x + row_w * 0.5, cy],
+                                    17.0 * sy.abs(),
+                                    0.5,
+                                    0.5,
+                                    *col,
+                                );
+                            }
+                        }
                     }
                 }
                 "LegacyRankDisplay" => {
@@ -4654,25 +5311,47 @@ impl ReplayRenderer {
         sx: f32,
         sy: f32,
         time_ms: f64,
+        beatmap: &ProcessedBeatmap,
         sim: &SimulationResult,
         hud: &HudSnapshot,
         alpha: f32,
     ) {
-        let (_, btns) = interpolate_cursor_pf(&sim.frames, time_ms);
-        let keys = [
-            ("K1", hud.k1_count, btns.k1_pressed(), [0.35, 0.78, 1.0, alpha]),
-            ("K2", hud.k2_count, btns.k2_pressed(), [0.35, 0.78, 1.0, alpha]),
-            ("M1", hud.m1_count, btns.m1_pressed(), [0.95, 0.45, 0.78, alpha]),
-            ("M2", hud.m2_count, btns.m2_pressed(), [0.95, 0.45, 0.78, alpha]),
-        ];
+        let mut keys_vec: Vec<(String, u32, bool, [f32; 4])> = Vec::new();
+        if beatmap.mode == 3 {
+            let n_cols = beatmap.mania.as_ref().map(|m| m.total_columns).unwrap_or(4).max(1);
+            for col in 0..n_cols {
+                let cnt = hud.mania_key_counts.get(col).copied().unwrap_or(0);
+                let pressed = sim
+                    .mania_column_presses
+                    .get(col)
+                    .is_some_and(|ivs| mania_col_held_at(ivs, time_ms));
+                let ac = argon_mania_column_colour(col, n_cols);
+                keys_vec.push((
+                    format!("K{}", col + 1),
+                    cnt,
+                    pressed,
+                    rgba_to_f32(ac, alpha),
+                ));
+            }
+        } else {
+            let (_, btns) = interpolate_cursor_pf(&sim.frames, time_ms);
+            keys_vec.extend([
+                ("K1".to_string(), hud.k1_count, btns.k1_pressed(), [0.35, 0.78, 1.0, alpha]),
+                ("K2".to_string(), hud.k2_count, btns.k2_pressed(), [0.35, 0.78, 1.0, alpha]),
+                ("M1".to_string(), hud.m1_count, btns.m1_pressed(), [0.95, 0.45, 0.78, alpha]),
+                ("M2".to_string(), hud.m2_count, btns.m2_pressed(), [0.95, 0.45, 0.78, alpha]),
+            ]);
+        }
+
+        let n = keys_vec.len().max(1);
         let bw = 38.0 * sx;
         let bh = 42.0 * sy;
         let gap = 4.0 * sx;
-        let total_w = bw * 4.0 + gap * 3.0;
+        let total_w = bw * n as f32 + gap * (n.saturating_sub(1)) as f32;
         let start_x = anchor_pos.x - origin[0] * total_w;
         let top_y = anchor_pos.y - origin[1] * bh;
 
-        for (i, (label, cnt, pressed, col)) in keys.iter().enumerate() {
+        for (i, (label, cnt, pressed, col)) in keys_vec.iter().enumerate() {
             let cx = start_x + i as f32 * (bw + gap) + bw * 0.5;
             let cy = top_y + bh * 0.5;
             let bg = if *pressed {
@@ -4690,10 +5369,10 @@ impl ReplayRenderer {
                 size: [bw, bh],
                 origin: [0.5, 0.5],
                 rotation: 0.0,
-                uv_rect: [0.0; 4],
+                uv_rect: [6.0 * sy, 0.0, 6.0 * sy, 0.0],
                 color: bg,
                 atlas_layer: 0,
-                flags: 1,
+                flags: 5,
                 extra: [0.0; 4],
             });
             self.gpu.atlas.push_text_instances(
@@ -4735,8 +5414,11 @@ impl ReplayRenderer {
         time_ms: f64,
         alpha: f32,
     ) {
-        let hw = beatmap.difficulty.hit_windows;
-        let max_w = hw.meh.max(1.0) as f32;
+        let max_w = if let Some(ref mania) = beatmap.mania {
+            mania.hit_windows.meh.max(1.0) as f32
+        } else {
+            beatmap.difficulty.hit_windows.meh.max(1.0) as f32
+        };
         let bar_len = max_w * 1.6;
         let bar_thick = 3.0 * 4.0 * 1.6;
 
@@ -4780,11 +5462,20 @@ impl ReplayRenderer {
             extra: [0.0; 4],
         });
 
-        let windows = [
-            (hw.meh as f32, [0.85, 0.68, 0.25, alpha]),
-            (hw.ok as f32, [0.35, 0.89, 0.45, alpha]),
-            (hw.great as f32, [0.20, 0.74, 1.0, alpha]),
-        ];
+        let mut windows: Vec<(f32, [f32; 4])> = Vec::with_capacity(5);
+        if let Some(ref mania) = beatmap.mania {
+            let mhw = mania.hit_windows;
+            windows.push((mhw.meh as f32, judgement_result_colour(JudgementKind::Meh, alpha)));
+            windows.push((mhw.ok as f32, judgement_result_colour(JudgementKind::Ok, alpha)));
+            windows.push((mhw.good as f32, judgement_result_colour(JudgementKind::Good, alpha)));
+            windows.push((mhw.great as f32, judgement_result_colour(JudgementKind::Great, alpha)));
+            windows.push((mhw.perfect as f32, judgement_result_colour(JudgementKind::Perfect, alpha)));
+        } else {
+            let hw = beatmap.difficulty.hit_windows;
+            windows.push((hw.meh as f32, [0.85, 0.68, 0.25, alpha]));
+            windows.push((hw.ok as f32, [0.35, 0.89, 0.45, alpha]));
+            windows.push((hw.great as f32, [0.20, 0.74, 1.0, alpha]));
+        }
         for (win, col) in windows {
             normal.push(SpriteInstance {
                 pos: center.to_array(),
@@ -4828,11 +5519,7 @@ impl ReplayRenderer {
                 let la = 0.45 * (1.0 - (age / 10000.0) as f32) * alpha;
                 let off = rel * bar_len * len_sc;
                 let p = Vec2::new(center.x + off * a_cos, center.y + off * a_sin);
-                let col = match jev.kind {
-                    JudgementKind::Great => [0.20, 0.74, 1.0, la],
-                    JudgementKind::Ok => [0.35, 0.89, 0.45, la],
-                    _ => [0.85, 0.68, 0.25, la],
-                };
+                let col = judgement_result_colour(jev.kind, la);
                 add.push(SpriteInstance {
                     pos: p.to_array(),
                     size: [3.0 * len_sc, bar_thick * thick_sc],
@@ -4979,28 +5666,64 @@ impl ReplayRenderer {
             alpha,
         );
 
-        // Hit counts: 300, 100, 50, 0
-        let count_rows = [
-            (self.assets.hit300.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_300), 40.0_f32, 160.0_f32, 0.0_f64),
-            (self.assets.hit100.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_100), 40.0, 220.0, 220.0),
-            (self.assets.hit50.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_50), 40.0, 280.0, 440.0),
-            (self.assets.hit0.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_miss), 240.0, 280.0, 660.0),
-        ];
-        for ((icon_opt, txt, ix, iy, delay), label) in count_rows.into_iter().zip(["300", "100", "50", "Miss"]) {
+        // Hit counts: standard (4 rows) vs mania (6 rows in 2 columns, matching LegacyRankingPanel case 3!)
+        let count_rows: Vec<(Option<AtlasRegion>, String, f32, f32, f64, &str, [f32; 4])> =
+            if beatmap.mode == 3 {
+                let ma = self.assets.mania.as_ref();
+                let icon_300 = ma.and_then(|m| {
+                    if m.hit300_visually_empty {
+                        m.default_hit300.as_ref().or(m.hit300.as_ref())
+                    } else {
+                        m.hit300.as_ref()
+                    }
+                }).map(|a| a.frames[0]);
+                let icon_300g = ma.and_then(|m| {
+                    if m.hit300g_visually_empty {
+                        m.default_hit300g.as_ref().or(m.hit300g.as_ref())
+                    } else {
+                        m.hit300g.as_ref()
+                    }
+                }).map(|a| a.frames[0]);
+                let icon_200 = ma.and_then(|m| m.hit200.as_ref()).map(|a| a.frames[0]);
+                let icon_100 = ma.and_then(|m| m.hit100.as_ref()).map(|a| a.frames[0]);
+                let icon_50 = ma.and_then(|m| m.hit50.as_ref()).map(|a| a.frames[0]);
+                let icon_0 = ma.and_then(|m| m.hit0.as_ref()).map(|a| a.frames[0]);
+                vec![
+                    (icon_300, format!("{}x", st.count_300), 40.0, 160.0, 0.0, "GREAT", [1.0, 1.0, 1.0, 1.0]),
+                    (icon_200, format!("{}x", st.count_katu), 40.0, 220.0, 160.0, "GOOD", [1.0, 1.0, 1.0, 1.0]),
+                    (icon_50, format!("{}x", st.count_50), 40.0, 280.0, 320.0, "MEH", [0.68, 0.85, 0.90, 1.0]),
+                    (icon_300g, format!("{}x", st.count_geki), 240.0, 160.0, 480.0, "PERFECT", [1.0, 1.0, 1.0, 1.0]),
+                    (icon_100, format!("{}x", st.count_100), 240.0, 220.0, 640.0, "OK", [1.0, 1.0, 1.0, 1.0]),
+                    (icon_0, format!("{}x", st.count_miss), 240.0, 280.0, 800.0, "MISS", [1.0, 1.0, 1.0, 1.0]),
+                ]
+            } else {
+                vec![
+                    (self.assets.hit300.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_300), 40.0, 160.0, 0.0, "300", [1.0, 1.0, 1.0, 1.0]),
+                    (self.assets.hit100.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_100), 40.0, 220.0, 220.0, "100", [1.0, 1.0, 1.0, 1.0]),
+                    (self.assets.hit50.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_50), 40.0, 280.0, 440.0, "50", [1.0, 1.0, 1.0, 1.0]),
+                    (self.assets.hit0.as_ref().map(|a| a.frames[0]), format!("{}x", st.count_miss), 240.0, 280.0, 660.0, "Miss", [1.0, 1.0, 1.0, 1.0]),
+                ]
+            };
+        for (icon_opt, txt, ix, iy, delay, label, tint) in count_rows {
             let elem_t = ((elapsed_ms - delay) / 300.0).clamp(0.0, 1.0) as f32;
             let elem_a = elem_t * alpha;
             if elem_a <= 0.005 {
                 continue;
             }
             if let Some(icon) = icon_opt {
-                let sc = (1.0 - 0.5 * elem_t) * v_scale;
+                let mut sc = (1.0 - 0.5 * elem_t) * v_scale;
+                // Keep wide mania judgement banners fitting neatly in the ranking column
+                let max_icon_w = 72.0 * magic;
+                if icon.display_width() * sc > max_icon_w && icon.display_width() > 0.0 {
+                    sc = max_icon_w / icon.display_width();
+                }
                 normal.push(SpriteInstance {
                     pos: [ix * magic, iy * magic],
                     size: [icon.display_width() * sc, icon.display_height() * sc],
                     origin: [0.5, 0.5],
                     rotation: 0.0,
                     uv_rect: icon.uv_rect,
-                    color: [1.0, 1.0, 1.0, elem_a],
+                    color: [tint[0], tint[1], tint[2], elem_a],
                     atlas_layer: icon.layer,
                     flags: 0,
                     extra: [0.0; 4],
@@ -5008,7 +5731,7 @@ impl ReplayRenderer {
             } else {
                 self.gpu.atlas.push_text_instances(
                     &self.gpu.queue, normal, label, [ix * magic, iy * magic],
-                    19.0 * magic, 0.5, 0.5, [0.85, 0.85, 0.85, elem_a],
+                    16.0 * magic, 0.5, 0.5, [0.85, 0.85, 0.85, elem_a],
                 );
             }
             let txt_t = ((elapsed_ms - delay - 150.0) / 280.0).clamp(0.0, 1.0) as f32;
@@ -5279,6 +6002,1366 @@ impl ReplayRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_mania_gameplay(
+        &mut self,
+        normal: &mut Vec<SpriteInstance>,
+        add: &mut Vec<SpriteInstance>,
+        beatmap: &ProcessedBeatmap,
+        replay: &ParsedReplay,
+        sim: &SimulationResult,
+        skin: &SkinPackage,
+        cfg: &RenderConfig,
+        time_ms: f64,
+        clock_rate: f64,
+        v_w: f32,
+        v_scale: f32,
+        gameplay_alpha: f32,
+    ) {
+        let Some(ref mania) = beatmap.mania else {
+            return;
+        };
+        let total_cols = mania.total_columns.max(1);
+        let mcfg = skin.mania_config(total_cols);
+        let is_argon = skin.is_argon;
+
+        let upscroll = match cfg.mania_scroll_direction {
+            ManiaScrollDirection::SkinDefault => mcfg.upside_down,
+            ManiaScrollDirection::Down => false,
+            ManiaScrollDirection::Up => true,
+        };
+        let eff_scroll_speed = if cfg.mania_auto_scroll_speed {
+            replay
+                .mods
+                .mania_scroll_speed
+                .unwrap_or(cfg.mania_scroll_speed)
+        } else {
+            cfg.mania_scroll_speed
+        }
+        .clamp(1.0, 40.0);
+        let constant_speed = cfg.mania_constant_speed || replay.mods.constant_speed;
+
+        let stage_top_v = if is_argon { 30.0 } else { 0.0 };
+        let stage_bot_v = if is_argon { VIRTUAL_HEIGHT - 30.0 } else { VIRTUAL_HEIGHT };
+        let stage_h_v = stage_bot_v - stage_top_v;
+        let hit_inset_v = if is_argon { 110.0 } else { mcfg.hit_position };
+        let scroll_len_v = (stage_h_v - hit_inset_v).max(60.0);
+
+        let target_time_range = 11485.0 / (eff_scroll_speed as f64);
+        let eff_time_range = target_time_range
+            * clock_rate
+            * ((VIRTUAL_HEIGHT - hit_inset_v) as f64
+                / (VIRTUAL_HEIGHT - ManiaSkinConfig::DEFAULT_HIT_POSITION) as f64);
+
+        let hit_y_v = if upscroll {
+            stage_top_v + hit_inset_v
+        } else {
+            stage_bot_v - hit_inset_v
+        };
+        let scroll_top_v = if upscroll { hit_y_v } else { stage_top_v };
+        let scroll_bot_v = if upscroll { stage_bot_v } else { hit_y_v };
+
+        let y_at_time_v = |t: f64| -> f32 {
+            let off_v =
+                mania.scroll_position_at(t, time_ms, eff_time_range, scroll_len_v, constant_speed);
+            if upscroll {
+                hit_y_v + off_v
+            } else {
+                hit_y_v - off_v
+            }
+        };
+
+        #[derive(Clone, Copy)]
+        struct ColGeom {
+            col_in_stage: usize,
+            stage_cols: usize,
+            x_left_v: f32,
+            width_v: f32,
+        }
+        #[derive(Clone, Copy)]
+        struct StageGeom {
+            x_left_v: f32,
+            width_v: f32,
+            first_col: usize,
+            cols: usize,
+        }
+
+        let stage_gap_v = if mania.stages.len() > 1 {
+            mcfg.stage_separation.max(48.0)
+        } else {
+            0.0
+        };
+        let mut stage_widths = Vec::with_capacity(mania.stages.len());
+        for st in &mania.stages {
+            let scols = st.columns.max(1);
+            let scfg = if mania.stages.len() > 1 {
+                skin.mania_config(scols)
+            } else {
+                mcfg.clone()
+            };
+            let mut sw = 0.0_f32;
+            for c in 0..scols {
+                let cw = if is_argon {
+                    if scols % 2 == 1 && c == scols / 2 {
+                        120.0
+                    } else {
+                        60.0
+                    }
+                } else {
+                    scfg.column_width
+                        .get(c)
+                        .copied()
+                        .unwrap_or(ManiaSkinConfig::DEFAULT_COLUMN_SIZE)
+                };
+                sw += cw;
+                if c + 1 < scols {
+                    sw += if is_argon {
+                        2.0
+                    } else {
+                        scfg.column_spacing.get(c).copied().unwrap_or(0.0)
+                    };
+                }
+            }
+            stage_widths.push((sw, scfg));
+        }
+
+        let total_stages_w_v: f32 = stage_widths.iter().map(|(w, _)| *w).sum::<f32>()
+            + stage_gap_v * (mania.stages.len().saturating_sub(1) as f32);
+        let mut cur_stage_x_v = v_w * 0.5 + cfg.mania_stage_offset_x - total_stages_w_v * 0.5;
+
+        let mut stages_geom = Vec::with_capacity(mania.stages.len());
+        let mut cols_geom = Vec::with_capacity(total_cols);
+        let mut g_col = 0usize;
+        for (si, st) in mania.stages.iter().enumerate() {
+            let scols = st.columns.max(1);
+            let (sw, ref scfg) = stage_widths[si];
+            stages_geom.push(StageGeom {
+                x_left_v: cur_stage_x_v,
+                width_v: sw,
+                first_col: g_col,
+                cols: scols,
+            });
+            let mut cx_v = cur_stage_x_v;
+            for c in 0..scols {
+                let cw = if is_argon {
+                    if scols % 2 == 1 && c == scols / 2 {
+                        120.0
+                    } else {
+                        60.0
+                    }
+                } else {
+                    scfg.column_width
+                        .get(c)
+                        .copied()
+                        .unwrap_or(ManiaSkinConfig::DEFAULT_COLUMN_SIZE)
+                };
+                cols_geom.push(ColGeom {
+                    col_in_stage: c,
+                    stage_cols: scols,
+                    x_left_v: cx_v,
+                    width_v: cw,
+                });
+                cx_v += cw;
+                if c + 1 < scols {
+                    cx_v += if is_argon {
+                        2.0
+                    } else {
+                        scfg.column_spacing.get(c).copied().unwrap_or(0.0)
+                    };
+                }
+                g_col += 1;
+            }
+            cur_stage_x_v += sw + stage_gap_v;
+        }
+
+        let stage_top_px = stage_top_v * v_scale;
+        let stage_bot_px = stage_bot_v * v_scale;
+        let stage_h_px = stage_h_v * v_scale;
+        let hit_y_px = hit_y_v * v_scale;
+        let scroll_top_px = scroll_top_v * v_scale;
+        let scroll_bot_px = scroll_bot_v * v_scale;
+
+        // 1. Stage Background, Column Backgrounds, Separator Lines & HitTarget
+        for sg in &stages_geom {
+            let sx_px = sg.x_left_v * v_scale;
+            let sw_px = sg.width_v * v_scale;
+            if is_argon {
+                // Argon dark rounded stage container
+                normal.push(SpriteInstance {
+                    pos: [sx_px + sw_px * 0.5, (stage_top_px + stage_bot_px) * 0.5],
+                    size: [sw_px + 8.0 * v_scale, stage_h_px],
+                    origin: [0.5, 0.5],
+                    rotation: 0.0,
+                    uv_rect: [10.0 * v_scale, 0.0, 10.0 * v_scale, 0.0],
+                    color: [0.03, 0.035, 0.05, 0.90 * gameplay_alpha],
+                    atlas_layer: 0,
+                    flags: 5,
+                    extra: [0.0; 4],
+                });
+            } else if let Some(ref ma) = self.assets.mania {
+                if let Some(sl) = ma.stage_left {
+                    normal.push(SpriteInstance {
+                        pos: [sx_px + 0.05 * v_scale, stage_top_px],
+                        size: [sl.display_width() * v_scale, stage_h_px],
+                        origin: [1.0, 0.0],
+                        rotation: 0.0,
+                        uv_rect: sl.uv_rect,
+                        color: [1.0, 1.0, 1.0, gameplay_alpha],
+                        atlas_layer: sl.layer,
+                        flags: 0,
+                        extra: [0.0; 4],
+                    });
+                }
+                if let Some(sr) = ma.stage_right {
+                    normal.push(SpriteInstance {
+                        pos: [sx_px + sw_px - 0.05 * v_scale, stage_top_px],
+                        size: [sr.display_width() * v_scale, stage_h_px],
+                        origin: [0.0, 0.0],
+                        rotation: 0.0,
+                        uv_rect: sr.uv_rect,
+                        color: [1.0, 1.0, 1.0, gameplay_alpha],
+                        atlas_layer: sr.layer,
+                        flags: 0,
+                        extra: [0.0; 4],
+                    });
+                }
+            }
+        }
+
+        for (col_idx, cg) in cols_geom.iter().enumerate() {
+            let cl_px = cg.x_left_v * v_scale;
+            let cw_px = cg.width_v * v_scale;
+            if is_argon {
+                normal.push(SpriteInstance {
+                    pos: [cl_px + cw_px * 0.5, (stage_top_px + stage_bot_px) * 0.5],
+                    size: [cw_px, stage_h_px],
+                    origin: [0.5, 0.5],
+                    rotation: 0.0,
+                    uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                    color: [0.06, 0.065, 0.09, 0.78 * gameplay_alpha],
+                    atlas_layer: 0,
+                    flags: 5,
+                    extra: [0.0; 4],
+                });
+            } else {
+                let bg_col = legacy_doubled_alpha_rgba(
+                    mcfg.column_colour(cg.col_in_stage),
+                    gameplay_alpha,
+                );
+                if bg_col[3] > 0.002 {
+                    normal.push(SpriteInstance {
+                        pos: [cl_px, stage_top_px],
+                        size: [cw_px, stage_h_px],
+                        origin: [0.0, 0.0],
+                        rotation: 0.0,
+                        uv_rect: [0.0; 4],
+                        color: bg_col,
+                        atlas_layer: 0,
+                        flags: 1,
+                        extra: [0.0; 4],
+                    });
+                }
+
+                // Column separator lines inside HitTargetInsetContainer
+                let line_col =
+                    legacy_doubled_alpha_rgba(mcfg.colour_column_line(), gameplay_alpha);
+                if line_col[3] > 0.002 {
+                    let left_lw = mcfg.column_line_width.get(cg.col_in_stage).copied().unwrap_or(2.0);
+                    if left_lw > 0.0 {
+                        normal.push(SpriteInstance {
+                            pos: [cl_px, scroll_top_px],
+                            size: [left_lw * 0.740 * v_scale, scroll_bot_px - scroll_top_px],
+                            origin: [0.0, 0.0],
+                            rotation: 0.0,
+                            uv_rect: [0.0; 4],
+                            color: line_col,
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                    let is_last = cg.col_in_stage + 1 == cg.stage_cols;
+                    let right_lw = mcfg
+                        .column_line_width
+                        .get(cg.col_in_stage + 1)
+                        .copied()
+                        .unwrap_or(2.0);
+                    if right_lw > 0.0 && (skin.ini.version >= 2.4 || is_last) {
+                        let off_x = if is_last { -0.16 * v_scale } else { 0.0 };
+                        normal.push(SpriteInstance {
+                            pos: [cl_px + cw_px + off_x, scroll_top_px],
+                            size: [right_lw * 0.740 * v_scale, scroll_bot_px - scroll_top_px],
+                            origin: [1.0, 0.0],
+                            rotation: 0.0,
+                            uv_rect: [0.0; 4],
+                            color: line_col,
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                }
+            }
+
+            // 2. Column StageLight (Legacy) or Argon Column Background Press Glow
+            if let Some(ivs) = sim.mania_column_presses.get(col_idx) {
+                if let Some((ps, pe)) = mania_col_last_interval(ivs, time_ms) {
+                    if is_argon {
+                        let ac = argon_mania_column_colour(cg.col_in_stage, cg.stage_cols);
+                        let glow_a = if time_ms <= pe {
+                            ((time_ms - ps) / 70.0).clamp(0.0, 1.0) as f32 * 0.28
+                        } else if time_ms <= pe + 500.0 {
+                            (1.0 - ease_out_quint(((time_ms - pe) / 500.0) as f32)) * 0.22
+                        } else {
+                            0.0
+                        };
+                        if glow_a > 0.003 {
+                            add.push(SpriteInstance {
+                                pos: [cl_px + cw_px * 0.5, hit_y_px],
+                                size: [cw_px, 240.0 * v_scale * if upscroll { -1.0 } else { 1.0 }],
+                                origin: [0.5, 1.0],
+                                rotation: 0.0,
+                                uv_rect: [4.0 * v_scale, 0.0, 4.0 * v_scale, 0.0],
+                                color: rgba_to_f32(ac, glow_a * gameplay_alpha),
+                                atlas_layer: 0,
+                                flags: 5 | 16,
+                                extra: [cl_px, stage_top_px, cl_px + cw_px, stage_bot_px],
+                            });
+                        }
+                    } else if let Some(ref ma) = self.assets.mania {
+                        if let Some(ref sl_seq) = ma.stage_light {
+                            let (la, lsy) = if time_ms <= pe {
+                                (1.0_f32, 1.0_f32)
+                            } else if time_ms <= pe + 250.0 {
+                                let p = ((time_ms - pe) / 250.0) as f32;
+                                (1.0 - p, 1.0 - p)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            if la > 0.005 && lsy > 0.005 {
+                                let reg = sl_seq.frame_at(time_ms - ps, true);
+                                let light_y_v = if upscroll {
+                                    stage_top_v + mcfg.light_position
+                                } else {
+                                    stage_bot_v - mcfg.light_position
+                                };
+                                let lh_v = reg.display_height()
+                                    * (cg.width_v / reg.display_width().max(1.0))
+                                    * lsy;
+                                let dir_s = if upscroll { -1.0 } else { 1.0 };
+                                let lcol = legacy_disallow_zero_alpha_rgba(
+                                    mcfg.column_light_colour(cg.col_in_stage),
+                                    la * gameplay_alpha,
+                                );
+                                add.push(SpriteInstance {
+                                    pos: [cl_px + cw_px * 0.5, light_y_v * v_scale],
+                                    size: [cw_px, lh_v * v_scale * dir_s],
+                                    origin: [0.5, 1.0],
+                                    rotation: 0.0,
+                                    uv_rect: reg.uv_rect,
+                                    color: lcol,
+                                    atlas_layer: reg.layer,
+                                    flags: 16,
+                                    extra: [cl_px, stage_top_px, cl_px + cw_px, stage_bot_px],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Legacy HitTarget (StageHint + JudgementLine) across each stage
+        if !is_argon {
+            for sg in &stages_geom {
+                let sx_px = sg.x_left_v * v_scale;
+                let sw_px = sg.width_v * v_scale;
+                if let Some(ref ma) = self.assets.mania {
+                    if let Some(hint) = ma.stage_hint {
+                        let dir_s = if upscroll { -1.0 } else { 1.0 };
+                        normal.push(SpriteInstance {
+                            pos: [sx_px, hit_y_px],
+                            size: [
+                                sw_px,
+                                hint.display_height() * 0.9 * 1.6025 * v_scale * dir_s,
+                            ],
+                            origin: [0.0, 0.5],
+                            rotation: 0.0,
+                            uv_rect: hint.uv_rect,
+                            color: [1.0, 1.0, 1.0, gameplay_alpha],
+                            atlas_layer: hint.layer,
+                            flags: 0,
+                            extra: [0.0; 4],
+                        });
+                    }
+                }
+                if mcfg.show_judgement_line {
+                    let jl_col = legacy_disallow_zero_alpha_rgba(
+                        mcfg.colour_judgement_line(),
+                        0.9 * gameplay_alpha,
+                    );
+                    normal.push(SpriteInstance {
+                        pos: [sx_px, hit_y_px],
+                        size: [sw_px, (1.5 * v_scale).max(1.0)],
+                        origin: [0.0, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [0.0; 4],
+                        color: jl_col,
+                        atlas_layer: 0,
+                        flags: 1,
+                        extra: [0.0; 4],
+                    });
+                }
+            }
+        }
+
+        // Helper to draw KeyArea (either underlay when KeysUnderNotes=true, or overlay above notes)
+        let draw_key_area = |normal: &mut Vec<SpriteInstance>,
+                             add: &mut Vec<SpriteInstance>,
+                             mania_assets: Option<&ManiaGpuAssets>| {
+            for (col_idx, cg) in cols_geom.iter().enumerate() {
+                let cl_px = cg.x_left_v * v_scale;
+                let cw_px = cg.width_v * v_scale;
+                let cx_px = cl_px + cw_px * 0.5;
+                let ivs = sim.mania_column_presses.get(col_idx);
+
+                if is_argon {
+                    let ac = argon_mania_column_colour(cg.col_in_stage, cg.stage_cols);
+                    let last_iv = ivs.and_then(|v| mania_col_last_interval(v, time_ms));
+                    let is_down = last_iv.is_some_and(|(_, pe)| time_ms <= pe);
+                    let release_glow = last_iv
+                        .map(|(_, pe)| {
+                            if time_ms <= pe {
+                                1.0_f32
+                            } else if time_ms <= pe + 800.0 {
+                                1.0 - ease_out_quint(((time_ms - pe) / 800.0) as f32)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
+
+                    let area_h_v = hit_inset_v + 6.8;
+                    let area_h_px = area_h_v * v_scale;
+                    let key_edge_y = if upscroll { stage_top_px } else { stage_bot_px };
+                    let dir_s = if upscroll { -1.0 } else { 1.0 };
+
+                    // Argon receptor background capsule
+                    let bg_alpha = if is_down {
+                        0.85
+                    } else {
+                        0.30 * release_glow + 0.14
+                    };
+                    let mut bg_col = rgba_to_f32(ac, bg_alpha * gameplay_alpha);
+                    if !is_down {
+                        bg_col = darken(bg_col, 0.8);
+                    }
+                    normal.push(SpriteInstance {
+                        pos: [cx_px, key_edge_y],
+                        size: [cw_px, area_h_px * dir_s],
+                        origin: [0.5, 1.0],
+                        rotation: 0.0,
+                        uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                        color: bg_col,
+                        atlas_layer: 0,
+                        flags: 5,
+                        extra: [0.0; 4],
+                    });
+
+                    // Argon hit target line capsule at hit_y_px
+                    let line_gray = 0.77 + 0.23 * release_glow;
+                    normal.push(SpriteInstance {
+                        pos: [cx_px, hit_y_px],
+                        size: [cw_px, 6.8 * v_scale],
+                        origin: [0.5, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [3.4 * v_scale, 0.0, 3.4 * v_scale, 0.0],
+                        color: [line_gray, line_gray, line_gray, gameplay_alpha],
+                        atlas_layer: 0,
+                        flags: 5,
+                        extra: [0.0; 4],
+                    });
+
+                    // Top hollow pill icon + bottom 3 dots inside ArgonKeyArea
+                    let pill_y = hit_y_px + dir_s * 30.0 * v_scale;
+                    let pill_sc = if is_down { 0.9 } else { 1.0 };
+                    normal.push(SpriteInstance {
+                        pos: [cx_px, pill_y],
+                        size: [22.0 * v_scale * pill_sc, 14.0 * v_scale * pill_sc],
+                        origin: [0.5, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [7.0 * v_scale * pill_sc, 3.5 * v_scale, 7.0 * v_scale * pill_sc, 3.5 * v_scale],
+                        color: [1.0, 1.0, 1.0, 0.92 * gameplay_alpha],
+                        atlas_layer: 0,
+                        flags: 5,
+                        extra: [0.0; 4],
+                    });
+
+                    let dots_base_y = key_edge_y - dir_s * 30.0 * v_scale;
+                    let dot_col = if is_down {
+                        [1.0, 1.0, 1.0, gameplay_alpha]
+                    } else {
+                        rgba_to_f32(ac, 0.90 * gameplay_alpha)
+                    };
+                    for (dx, dy) in [(0.0_f32, 0.0_f32), (-7.0, 8.4), (7.0, 8.4)] {
+                        add.push(SpriteInstance {
+                            pos: [cx_px + dx * v_scale, dots_base_y + dir_s * dy * v_scale],
+                            size: [8.0 * v_scale, 8.0 * v_scale],
+                            origin: [0.5, 0.5],
+                            rotation: 0.0,
+                            uv_rect: [0.0; 4],
+                            color: dot_col,
+                            atlas_layer: 0,
+                            flags: 3,
+                            extra: [0.0; 4],
+                        });
+                    }
+                } else if let Some(ma) = mania_assets {
+                    if let Some(ca) = ma.columns.get(col_idx) {
+                        // LegacyKeyArea holds KeyImageD for FADE_IN_DURATION (80ms) after release!
+                        let show_down = ivs
+                            .and_then(|v| mania_col_last_interval(v, time_ms))
+                            .is_some_and(|(_, pe)| time_ms <= pe + 80.0);
+                        let seq_opt = if show_down {
+                            ca.key_down.as_ref().or(ca.key_up.as_ref())
+                        } else {
+                            ca.key_up.as_ref()
+                        };
+                        if let Some(seq) = seq_opt {
+                            let reg = seq.frame_at(time_ms, true);
+                            let kh_v =
+                                reg.display_height() * (cg.width_v / reg.display_width().max(1.0));
+                            let flip_when_up = mcfg
+                                .flip_settings
+                                .get(&format!("KeyFlipWhenUpsideDown{}", cg.col_in_stage))
+                                .or_else(|| mcfg.flip_settings.get("KeyFlipWhenUpsideDown"))
+                                .copied()
+                                .unwrap_or(true);
+                            let key_edge_y = if upscroll { stage_top_px } else { stage_bot_px };
+                            if upscroll {
+                                if flip_when_up {
+                                    normal.push(SpriteInstance {
+                                        pos: [cx_px, key_edge_y],
+                                        size: [cw_px, -kh_v * v_scale],
+                                        origin: [0.5, 1.0],
+                                        rotation: 0.0,
+                                        uv_rect: reg.uv_rect,
+                                        color: [1.0, 1.0, 1.0, gameplay_alpha],
+                                        atlas_layer: reg.layer,
+                                        flags: 0,
+                                        extra: [0.0; 4],
+                                    });
+                                } else {
+                                    normal.push(SpriteInstance {
+                                        pos: [cx_px, key_edge_y],
+                                        size: [cw_px, kh_v * v_scale],
+                                        origin: [0.5, 0.0],
+                                        rotation: 0.0,
+                                        uv_rect: reg.uv_rect,
+                                        color: [1.0, 1.0, 1.0, gameplay_alpha],
+                                        atlas_layer: reg.layer,
+                                        flags: 0,
+                                        extra: [0.0; 4],
+                                    });
+                                }
+                            } else {
+                                normal.push(SpriteInstance {
+                                    pos: [cx_px, key_edge_y],
+                                    size: [cw_px, kh_v * v_scale],
+                                    origin: [0.5, 1.0],
+                                    rotation: 0.0,
+                                    uv_rect: reg.uv_rect,
+                                    color: [1.0, 1.0, 1.0, gameplay_alpha],
+                                    atlas_layer: reg.layer,
+                                    flags: 0,
+                                    extra: [0.0; 4],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // 3. Underlay KeyArea when KeysUnderNotes is true
+        if !is_argon && mcfg.keys_under_notes {
+            draw_key_area(normal, add, self.assets.mania.as_ref());
+        }
+
+        // 4. Barlines (clipped vertically to scroll area)
+        if cfg.mania_show_barlines && mcfg.bar_line_height > 0.0 {
+            let bl_col = if is_argon {
+                [1.0, 1.0, 1.0, 0.30 * gameplay_alpha]
+            } else {
+                let c = mcfg.colour_barline();
+                rgba_to_f32(c, 0.85 * gameplay_alpha)
+            };
+            let bl_h_px = (1.5 * mcfg.bar_line_height * v_scale).max(1.0);
+            for bl in &mania.bar_lines {
+                let y_v = y_at_time_v(bl.time);
+                if y_v < scroll_top_v - 4.0 || y_v > scroll_bot_v + 4.0 {
+                    continue;
+                }
+                let y_px = y_v * v_scale;
+                for sg in &stages_geom {
+                    let sx_px = sg.x_left_v * v_scale;
+                    let sw_px = sg.width_v * v_scale;
+                    normal.push(SpriteInstance {
+                        pos: [sx_px, y_px],
+                        size: [sw_px, bl_h_px],
+                        origin: [0.0, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [0.0; 4],
+                        color: bl_col,
+                        atlas_layer: 0,
+                        flags: 1 | 16,
+                        extra: [sx_px, scroll_top_px, sx_px + sw_px, scroll_bot_px],
+                    });
+                }
+            }
+        }
+
+        // 5. Notes & Hold Notes (reverse order so earlier notes sit on top)
+        let note_h_scale_w = mcfg.effective_note_height_scale_width();
+        for idx in (0..mania.objects.len()).rev() {
+            let obj = &mania.objects[idx];
+            let Some(cg) = cols_geom.get(obj.column) else {
+                continue;
+            };
+            let cl_px = cg.x_left_v * v_scale;
+            let cw_px = cg.width_v * v_scale;
+            let cx_px = cl_px + cw_px * 0.5;
+            let stage_clip = [cl_px, stage_top_px, cl_px + cw_px, stage_bot_px];
+
+            let base_rgb = if cfg.mania_timing_based_note_colouring {
+                mania_timing_snap_colour(&beatmap.timing_points, obj.start_time)
+            } else if is_argon {
+                let ac = argon_mania_column_colour(cg.col_in_stage, cg.stage_cols);
+                [ac[0] as f32 / 255.0, ac[1] as f32 / 255.0, ac[2] as f32 / 255.0]
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+
+            match (&obj.kind, sim.mania_outcomes.get(idx)) {
+                (ManiaObjectKind::Note, Some(ManiaObjectOutcome::Note(no))) => {
+                    if no.kind.is_hit() && time_ms >= no.hit_time {
+                        continue;
+                    }
+                    let mut obj_alpha = gameplay_alpha;
+                    if !no.kind.is_hit() && time_ms >= no.hit_time {
+                        let dt = time_ms - no.hit_time;
+                        if dt >= 150.0 {
+                            continue;
+                        }
+                        obj_alpha *= 1.0 - ease_in_quad((dt / 150.0) as f32);
+                    }
+                    let y_v = y_at_time_v(obj.start_time);
+                    if y_v < stage_top_v - 160.0 || y_v > stage_bot_v + 160.0 {
+                        continue;
+                    }
+                    let y_px = y_v * v_scale;
+
+                    if is_argon {
+                        let nh_px = 42.0 * v_scale;
+                        let dir_s = if upscroll { -1.0 } else { 1.0 };
+                        // Outer dark bevel + accent capsule + white chevron bar
+                        normal.push(SpriteInstance {
+                            pos: [cx_px, y_px],
+                            size: [cw_px, nh_px * dir_s],
+                            origin: [0.5, 1.0],
+                            rotation: 0.0,
+                            uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                            color: [base_rgb[0] * 0.45, base_rgb[1] * 0.45, base_rgb[2] * 0.45, obj_alpha],
+                            atlas_layer: 0,
+                            flags: 5 | 16,
+                            extra: stage_clip,
+                        });
+                        normal.push(SpriteInstance {
+                            pos: [cx_px, y_px],
+                            size: [cw_px, nh_px * 0.82 * dir_s],
+                            origin: [0.5, 1.0],
+                            rotation: 0.0,
+                            uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                            color: [base_rgb[0], base_rgb[1], base_rgb[2], obj_alpha],
+                            atlas_layer: 0,
+                            flags: 5 | 16,
+                            extra: stage_clip,
+                        });
+                        // Crisp Argon chevron indicator inside note
+                        let chev_y = y_px - dir_s * nh_px * 0.36;
+                        for (dx, ang) in [(-4.8_f32, 0.55_f32 * dir_s), (4.8, -0.55 * dir_s)] {
+                            normal.push(SpriteInstance {
+                                pos: [cx_px + dx * v_scale, chev_y],
+                                size: [12.5 * v_scale, 3.8 * v_scale],
+                                origin: [0.5, 0.5],
+                                rotation: ang,
+                                uv_rect: [1.9 * v_scale, 0.0, 1.9 * v_scale, 0.0],
+                                color: [1.0, 1.0, 1.0, 0.95 * obj_alpha],
+                                atlas_layer: 0,
+                                flags: 5 | 16,
+                                extra: stage_clip,
+                            });
+                        }
+                    } else if let Some(ref ma) = self.assets.mania {
+                        if let Some(ref seq) = ma.columns.get(obj.column).and_then(|c| c.note.as_ref()) {
+                            let reg = seq.frame_at(time_ms - (obj.start_time - 2000.0), true);
+                            let nh_v = reg.display_height()
+                                * (note_h_scale_w / reg.display_width().max(1.0));
+                            let flip_up = mcfg
+                                .flip_settings
+                                .get(&format!("NoteFlipWhenUpsideDown{}", cg.col_in_stage))
+                                .or_else(|| mcfg.flip_settings.get("NoteFlipWhenUpsideDown"))
+                                .copied()
+                                .unwrap_or(true);
+                            if upscroll && !flip_up {
+                                normal.push(SpriteInstance {
+                                    pos: [cx_px, y_px],
+                                    size: [cw_px, nh_v * v_scale],
+                                    origin: [0.5, 0.0],
+                                    rotation: 0.0,
+                                    uv_rect: reg.uv_rect,
+                                    color: [base_rgb[0], base_rgb[1], base_rgb[2], obj_alpha],
+                                    atlas_layer: reg.layer,
+                                    flags: 16,
+                                    extra: stage_clip,
+                                });
+                            } else {
+                                let dir_s = if upscroll { -1.0 } else { 1.0 };
+                                normal.push(SpriteInstance {
+                                    pos: [cx_px, y_px],
+                                    size: [cw_px, nh_v * v_scale * dir_s],
+                                    origin: [0.5, 1.0],
+                                    rotation: 0.0,
+                                    uv_rect: reg.uv_rect,
+                                    color: [base_rgb[0], base_rgb[1], base_rgb[2], obj_alpha],
+                                    atlas_layer: reg.layer,
+                                    flags: 16,
+                                    extra: stage_clip,
+                                });
+                            }
+                        }
+                    }
+                }
+                (ManiaObjectKind::Hold { .. }, Some(ManiaObjectOutcome::Hold(ho))) => {
+                    if ho.tail_kind.is_hit() && time_ms >= ho.tail_hit_time {
+                        continue;
+                    }
+                    let mut obj_alpha = gameplay_alpha;
+                    if !ho.tail_kind.is_hit() && time_ms >= ho.tail_hit_time {
+                        let dt = time_ms - ho.tail_hit_time;
+                        if dt >= 150.0 {
+                            continue;
+                        }
+                        obj_alpha *= 1.0 - ease_in_quad((dt / 150.0) as f32);
+                    }
+
+                    let eff_head_t = if time_ms < obj.start_time {
+                        obj.start_time
+                    } else if let Some(clamp_end) = ho.hold_clamp_until {
+                        time_ms.min(clamp_end).clamp(obj.start_time, obj.end_time)
+                    } else {
+                        obj.start_time
+                    };
+
+                    let head_y_v = y_at_time_v(eff_head_t);
+                    let tail_y_v = y_at_time_v(obj.end_time);
+                    let min_y_v = head_y_v.min(tail_y_v) - 160.0;
+                    let max_y_v = head_y_v.max(tail_y_v) + 160.0;
+                    if max_y_v < stage_top_v || min_y_v > stage_bot_v {
+                        continue;
+                    }
+
+                    let is_holding_now = mania_col_held_at(&ho.holding_intervals, time_ms);
+                    let dim_mul = if let Some(mt) = ho.missing_start_time {
+                        if time_ms >= mt {
+                            let p = ((time_ms - mt) / 60.0).clamp(0.0, 1.0) as f32;
+                            1.0 - 0.58 * p
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let tint_col = [
+                        base_rgb[0] * dim_mul,
+                        base_rgb[1] * dim_mul,
+                        base_rgb[2] * dim_mul,
+                        obj_alpha,
+                    ];
+
+                    if is_argon {
+                        let nh_px = 42.0 * v_scale;
+                        let head_y_px = head_y_v * v_scale;
+                        let tail_y_px = tail_y_v * v_scale;
+                        let dir_s = if upscroll { -1.0 } else { 1.0 };
+
+                        let (body_top_px, body_bot_px, mask_clip) = if upscroll {
+                            let hc = head_y_px + nh_px * 0.5;
+                            let tc = tail_y_px + nh_px * 0.5;
+                            (
+                                hc,
+                                tc.max(hc),
+                                [cl_px, stage_top_px.max(hc - nh_px * 0.5), cl_px + cw_px, stage_bot_px],
+                            )
+                        } else {
+                            let hc = head_y_px - nh_px * 0.5;
+                            let tc = tail_y_px - nh_px * 0.5;
+                            (
+                                tc.min(hc),
+                                hc,
+                                [cl_px, stage_top_px, cl_px + cw_px, stage_bot_px.min(hc + nh_px * 0.5)],
+                            )
+                        };
+
+                        let body_h_px = (body_bot_px - body_top_px).max(0.0);
+                        if body_h_px > 0.5 {
+                            normal.push(SpriteInstance {
+                                pos: [cx_px, (body_top_px + body_bot_px) * 0.5],
+                                size: [cw_px, body_h_px + nh_px],
+                                origin: [0.5, 0.5],
+                                rotation: 0.0,
+                                uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                                color: [tint_col[0] * 0.68, tint_col[1] * 0.68, tint_col[2] * 0.68, obj_alpha * 0.88],
+                                atlas_layer: 0,
+                                flags: 5 | 16,
+                                extra: stage_clip,
+                            });
+                        }
+                        // Tail cap
+                        normal.push(SpriteInstance {
+                            pos: [cx_px, tail_y_px],
+                            size: [cw_px, nh_px * 0.82 * dir_s],
+                            origin: [0.5, 1.0],
+                            rotation: 0.0,
+                            uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                            color: [tint_col[0] * 0.85, tint_col[1] * 0.85, tint_col[2] * 0.85, obj_alpha],
+                            atlas_layer: 0,
+                            flags: 5 | 16,
+                            extra: mask_clip,
+                        });
+                        // Head cap + chevron
+                        normal.push(SpriteInstance {
+                            pos: [cx_px, head_y_px],
+                            size: [cw_px, nh_px * 0.82 * dir_s],
+                            origin: [0.5, 1.0],
+                            rotation: 0.0,
+                            uv_rect: [6.8 * v_scale, 0.0, 6.8 * v_scale, 0.0],
+                            color: tint_col,
+                            atlas_layer: 0,
+                            flags: 5 | 16,
+                            extra: stage_clip,
+                        });
+                        let chev_y = head_y_px - dir_s * nh_px * 0.36;
+                        for (dx, ang) in [(-4.8_f32, 0.55_f32 * dir_s), (4.8, -0.55 * dir_s)] {
+                            normal.push(SpriteInstance {
+                                pos: [cx_px + dx * v_scale, chev_y],
+                                size: [12.5 * v_scale, 3.8 * v_scale],
+                                origin: [0.5, 0.5],
+                                rotation: ang,
+                                uv_rect: [1.9 * v_scale, 0.0, 1.9 * v_scale, 0.0],
+                                color: [1.0, 1.0, 1.0, 0.95 * obj_alpha],
+                                atlas_layer: 0,
+                                flags: 5 | 16,
+                                extra: stage_clip,
+                            });
+                        }
+                    } else if let Some(ref ma) = self.assets.mania {
+                        if let Some(ca) = ma.columns.get(obj.column) {
+                            let head_reg_opt = ca
+                                .hold_head
+                                .as_ref()
+                                .map(|s| s.frame_at(time_ms - (obj.start_time - 2000.0), true));
+                            let tail_reg_opt = ca
+                                .hold_tail
+                                .as_ref()
+                                .map(|s| s.frame_at(time_ms - (obj.start_time - 2000.0), true));
+                            let body_reg_opt = ca.hold_body.as_ref().map(|s| {
+                                if is_holding_now {
+                                    s.frame_at(time_ms - obj.start_time, true)
+                                } else {
+                                    s.frames[0]
+                                }
+                            });
+
+                            let head_h_v = head_reg_opt
+                                .map(|r| r.display_height() * (note_h_scale_w / r.display_width().max(1.0)))
+                                .unwrap_or(16.0);
+                            let tail_h_v = tail_reg_opt
+                                .map(|r| r.display_height() * (note_h_scale_w / r.display_width().max(1.0)))
+                                .unwrap_or(head_h_v);
+
+                            let head_y_px = head_y_v * v_scale;
+                            let tail_y_px = tail_y_v * v_scale;
+                            let head_h_px = head_h_v * v_scale;
+                            let tail_h_px = tail_h_v * v_scale;
+
+                            // Exact DrawableHoldNote maskingContainer & bodyPiece bounds:
+                            let (body_top_px, body_bot_px, body_tail_clip) = if upscroll {
+                                let hc = head_y_px + head_h_px * 0.5;
+                                let tc = tail_y_px + tail_h_px * 0.5;
+                                (
+                                    hc,
+                                    tc.max(hc),
+                                    [cl_px, stage_top_px.max(hc), cl_px + cw_px, stage_bot_px],
+                                )
+                            } else {
+                                let hc = head_y_px - head_h_px * 0.5;
+                                let tc = tail_y_px - tail_h_px * 0.5;
+                                (
+                                    tc.min(hc),
+                                    hc,
+                                    [cl_px, stage_top_px, cl_px + cw_px, stage_bot_px.min(hc)],
+                                )
+                            };
+
+                            // 5a. Hold Body (stretched from center of tail to center of head, inset UVs to prevent atlas bleed)
+                            if let Some(b_reg) = body_reg_opt {
+                                let bh_px = body_bot_px - body_top_px;
+                                if bh_px > 0.5 {
+                                    let mut uv = b_reg.uv_rect;
+                                    let dv = (uv[3] - uv[1]) * (0.5 / (b_reg.height.max(2) as f32));
+                                    uv[1] += dv;
+                                    uv[3] -= dv;
+                                    if upscroll {
+                                        uv.swap(1, 3);
+                                    }
+                                    normal.push(SpriteInstance {
+                                        pos: [cx_px, body_top_px],
+                                        size: [cw_px, bh_px],
+                                        origin: [0.5, 0.0],
+                                        rotation: 0.0,
+                                        uv_rect: uv,
+                                        color: tint_col,
+                                        atlas_layer: b_reg.layer,
+                                        flags: 16,
+                                        extra: body_tail_clip,
+                                    });
+                                }
+                            }
+
+                            // 5b. Hold Tail (vertically inverted relative to Head, masked at head center)
+                            if let Some(t_reg) = tail_reg_opt {
+                                let mut uv = t_reg.uv_rect;
+                                if !upscroll {
+                                    // Downscroll tail is inverted (`LegacyHoldNoteTailPiece.OnDirectionChanged`)
+                                    uv.swap(1, 3);
+                                    normal.push(SpriteInstance {
+                                        pos: [cx_px, tail_y_px],
+                                        size: [cw_px, tail_h_px],
+                                        origin: [0.5, 1.0],
+                                        rotation: 0.0,
+                                        uv_rect: uv,
+                                        color: tint_col,
+                                        atlas_layer: t_reg.layer,
+                                        flags: 16,
+                                        extra: body_tail_clip,
+                                    });
+                                } else {
+                                    normal.push(SpriteInstance {
+                                        pos: [cx_px, tail_y_px],
+                                        size: [cw_px, tail_h_px],
+                                        origin: [0.5, 0.0],
+                                        rotation: 0.0,
+                                        uv_rect: uv,
+                                        color: tint_col,
+                                        atlas_layer: t_reg.layer,
+                                        flags: 16,
+                                        extra: body_tail_clip,
+                                    });
+                                }
+                            }
+
+                            // 5c. Hold Head (stays frozen at receptor while held, sits above body)
+                            if let Some(h_reg) = head_reg_opt {
+                                let dir_s = if upscroll { -1.0 } else { 1.0 };
+                                normal.push(SpriteInstance {
+                                    pos: [cx_px, head_y_px],
+                                    size: [cw_px, head_h_px * dir_s],
+                                    origin: [0.5, 1.0],
+                                    rotation: 0.0,
+                                    uv_rect: h_reg.uv_rect,
+                                    color: tint_col,
+                                    atlas_layer: h_reg.layer,
+                                    flags: 16,
+                                    extra: stage_clip,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Mania Hidden (HD) / FadeIn (FI) / Cover (CO) Playfield Cover
+        if replay.mods.hidden || replay.mods.fade_in || replay.mods.cover {
+            let cover_frac = if replay.mods.cover {
+                replay.mods.cover_amount.clamp(0.1, 0.85)
+            } else {
+                0.45
+            };
+            let cover_receptor_side = replay.mods.hidden && !replay.mods.fade_in;
+            let solid_len = scroll_len_v * cover_frac * 0.65 * v_scale;
+            let grad_steps = 12usize;
+            let grad_len = scroll_len_v * cover_frac * 0.35 * v_scale;
+            for sg in &stages_geom {
+                let sx_px = sg.x_left_v * v_scale;
+                let sw_px = sg.width_v * v_scale;
+                let from_receptor = cover_receptor_side;
+                let cover_from_top = (from_receptor && upscroll) || (!from_receptor && !upscroll);
+                if cover_from_top {
+                    normal.push(SpriteInstance {
+                        pos: [sx_px, scroll_top_px],
+                        size: [sw_px, solid_len],
+                        origin: [0.0, 0.0],
+                        rotation: 0.0,
+                        uv_rect: [0.0; 4],
+                        color: [0.0, 0.0, 0.0, gameplay_alpha],
+                        atlas_layer: 0,
+                        flags: 1,
+                        extra: [0.0; 4],
+                    });
+                    let step_h = grad_len / grad_steps as f32;
+                    for si in 0..grad_steps {
+                        let a = 1.0 - (si as f32 + 0.5) / grad_steps as f32;
+                        normal.push(SpriteInstance {
+                            pos: [sx_px, scroll_top_px + solid_len + si as f32 * step_h],
+                            size: [sw_px, step_h + 0.5],
+                            origin: [0.0, 0.0],
+                            rotation: 0.0,
+                            uv_rect: [0.0; 4],
+                            color: [0.0, 0.0, 0.0, a * gameplay_alpha],
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                } else {
+                    normal.push(SpriteInstance {
+                        pos: [sx_px, scroll_bot_px],
+                        size: [sw_px, solid_len],
+                        origin: [0.0, 1.0],
+                        rotation: 0.0,
+                        uv_rect: [0.0; 4],
+                        color: [0.0, 0.0, 0.0, gameplay_alpha],
+                        atlas_layer: 0,
+                        flags: 1,
+                        extra: [0.0; 4],
+                    });
+                    let step_h = grad_len / grad_steps as f32;
+                    for si in 0..grad_steps {
+                        let a = 1.0 - (si as f32 + 0.5) / grad_steps as f32;
+                        normal.push(SpriteInstance {
+                            pos: [sx_px, scroll_bot_px - solid_len - si as f32 * step_h],
+                            size: [sw_px, step_h + 0.5],
+                            origin: [0.0, 1.0],
+                            rotation: 0.0,
+                            uv_rect: [0.0; 4],
+                            color: [0.0, 0.0, 0.0, a * gameplay_alpha],
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                }
+            }
+        }
+
+        // 7. Overlay KeyArea (when KeysUnderNotes is false or Argon) + StageBottom
+        if is_argon || !mcfg.keys_under_notes {
+            draw_key_area(normal, add, self.assets.mania.as_ref());
+        }
+        if !is_argon {
+            if let Some(sb) = self.assets.mania.as_ref().and_then(|m| m.stage_bottom) {
+                for sg in &stages_geom {
+                    let sx_px = sg.x_left_v * v_scale;
+                    let sw_px = sg.width_v * v_scale;
+                    normal.push(SpriteInstance {
+                        pos: [sx_px + sw_px * 0.5, stage_bot_px],
+                        size: [sb.display_width() * v_scale, sb.display_height() * v_scale],
+                        origin: [0.5, 1.0],
+                        rotation: 0.0,
+                        uv_rect: sb.uv_rect,
+                        color: [1.0, 1.0, 1.0, gameplay_alpha],
+                        atlas_layer: sb.layer,
+                        flags: 0,
+                        extra: [0.0; 4],
+                    });
+                }
+            }
+        }
+
+        // 8. Single Active Stage Judgement (`LegacyManiaJudgementPiece` / `ArgonJudgementPiece`)
+        let max_j_life = if is_argon { 360.0 } else { 220.0 };
+        let j_end = sim.judgement_events.partition_point(|e| e.time <= time_ms);
+        for sg in &stages_geom {
+            let col_start = sg.first_col;
+            let col_end = sg.first_col + sg.cols;
+            let latest_j = sim.judgement_events[..j_end]
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(|(_, e)| time_ms - e.time <= max_j_life)
+                .find(|(_, e)| {
+                    let c = e.pos.x.round().max(0.0) as usize;
+                    e.show_judgement_sprite && e.kind.is_scorable_basic() && c >= col_start && c < col_end
+                });
+
+            if let Some((j_seed, jev)) = latest_j {
+                let vis = cfg.mania_judgement_visibility;
+                let skip_judgement = match vis {
+                    ManiaJudgementVisibility::HideMaxOnly => jev.kind == JudgementKind::Perfect,
+                    ManiaJudgementVisibility::HideMaxAnd300 => {
+                        matches!(jev.kind, JudgementKind::Perfect | JudgementKind::Great)
+                    }
+                    ManiaJudgementVisibility::SkinDefault => {
+                        skin.is_argon_pro
+                            && matches!(jev.kind, JudgementKind::Perfect | JudgementKind::Great)
+                    }
+                    ManiaJudgementVisibility::ShowAll => false,
+                };
+
+                if !skip_judgement {
+                    let dt = time_ms - jev.time;
+                    let stage_cx_px = (sg.x_left_v + sg.width_v * 0.5) * v_scale;
+                    let score_y_v = if is_argon {
+                        if upscroll { VIRTUAL_HEIGHT - 490.0 } else { 490.0 }
+                    } else if upscroll {
+                        VIRTUAL_HEIGHT - mcfg.score_position
+                    } else {
+                        mcfg.score_position
+                    };
+                    let score_y_px = score_y_v * v_scale;
+
+                    if is_argon {
+                        let fade_in = (dt / 30.0).clamp(0.0, 1.0) as f32;
+                        let fade_out = if dt > 180.0 {
+                            1.0 - ((dt - 180.0) / 180.0).clamp(0.0, 1.0) as f32
+                        } else {
+                            1.0
+                        };
+                        let ja = fade_in * fade_out * gameplay_alpha;
+                        if ja > 0.005 {
+                            let (lbl, col) = match jev.kind {
+                                JudgementKind::Perfect => ("PERFECT", judgement_result_colour(JudgementKind::Perfect, ja)),
+                                JudgementKind::Great => ("GREAT", judgement_result_colour(JudgementKind::Great, ja)),
+                                JudgementKind::Good => ("GOOD", judgement_result_colour(JudgementKind::Good, ja)),
+                                JudgementKind::Ok => ("OK", judgement_result_colour(JudgementKind::Ok, ja)),
+                                JudgementKind::Meh => ("MEH", judgement_result_colour(JudgementKind::Meh, ja)),
+                                _ => ("MISS", judgement_result_colour(JudgementKind::Miss, ja)),
+                            };
+                            let sc = 1.0 + 0.14 * ease_out_quint((dt / 360.0) as f32);
+                            self.gpu.atlas.push_text_instances(
+                                &self.gpu.queue,
+                                normal,
+                                lbl,
+                                [stage_cx_px, score_y_px],
+                                24.0 * sc * v_scale,
+                                0.5,
+                                0.5,
+                                col,
+                            );
+                        }
+                    } else if let Some(ref ma) = self.assets.mania {
+                        let seq_opt = match jev.kind {
+                            JudgementKind::Perfect => {
+                                if vis == ManiaJudgementVisibility::ShowAll && ma.hit300g_visually_empty {
+                                    ma.default_hit300g.as_ref().or(ma.hit300g.as_ref())
+                                } else {
+                                    ma.hit300g.as_ref()
+                                }
+                            }
+                            JudgementKind::Great => {
+                                if vis == ManiaJudgementVisibility::ShowAll && ma.hit300_visually_empty {
+                                    ma.default_hit300.as_ref().or(ma.hit300.as_ref())
+                                } else {
+                                    ma.hit300.as_ref()
+                                }
+                            }
+                            JudgementKind::Good => ma.hit200.as_ref(),
+                            JudgementKind::Ok => ma.hit100.as_ref(),
+                            JudgementKind::Meh => ma.hit50.as_ref(),
+                            _ => ma.hit0.as_ref(),
+                        };
+
+                        if let Some(seq) = seq_opt {
+                            let reg = seq.frame_at(dt, true);
+                            let ja = if dt < 20.0 {
+                                ease_out_quad((dt / 20.0) as f32)
+                            } else if dt <= 180.0 {
+                                1.0
+                            } else {
+                                1.0 - ease_in_quad(((dt - 180.0) / 40.0).clamp(0.0, 1.0) as f32)
+                            } * gameplay_alpha;
+                            if ja > 0.005 {
+                                let is_miss = jev.kind == JudgementKind::Miss;
+                                let j_sc = mania_judgement_bounce_scale(dt, is_miss) * v_scale;
+                                let rot = if is_miss {
+                                    let max_ang =
+                                        (deterministic_hash(j_seed, 77) * 11.46 - 5.73).to_radians();
+                                    max_ang * ease_out_quad((dt / 100.0).clamp(0.0, 1.0) as f32)
+                                } else {
+                                    0.0
+                                };
+                                normal.push(SpriteInstance {
+                                    pos: [stage_cx_px, score_y_px],
+                                    size: [reg.display_width() * j_sc, reg.display_height() * j_sc],
+                                    origin: [0.5, 0.5],
+                                    rotation: rot,
+                                    uv_rect: reg.uv_rect,
+                                    color: [1.0, 1.0, 1.0, ja],
+                                    atlas_layer: reg.layer,
+                                    flags: 0,
+                                    extra: [0.0; 4],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. Additive Hit Explosions (`LightingN` + `LightingL`)
+        if cfg.hit_lighting {
+            let exp_start = sim
+                .mania_explosions
+                .partition_point(|e| e.time + 200.0 < time_ms);
+            let exp_end = sim.mania_explosions.partition_point(|e| e.time <= time_ms);
+            for exp in &sim.mania_explosions[exp_start..exp_end] {
+                let Some(cg) = cols_geom.get(exp.column) else {
+                    continue;
+                };
+                let cx_px = (cg.x_left_v + cg.width_v * 0.5) * v_scale;
+                let dt = time_ms - exp.time;
+                if is_argon {
+                    let p = (dt / 200.0).clamp(0.0, 1.0) as f32;
+                    let ea = (1.0 - ease_out_quint(p)) * 0.75 * gameplay_alpha;
+                    let ac = argon_mania_column_colour(cg.col_in_stage, cg.stage_cols);
+                    let col = lighten(rgba_to_f32(ac, ea), 0.5);
+                    let w_px = cg.width_v * (1.0 + 0.6 * ease_out_quint(p)) * v_scale;
+                    let h_px = (24.0 + 28.0 * ease_out_quint(p)) * v_scale;
+                    add.push(SpriteInstance {
+                        pos: [cx_px, hit_y_px],
+                        size: [w_px, h_px],
+                        origin: [0.5, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [h_px * 0.5, 0.0, h_px * 0.5, 0.0],
+                        color: col,
+                        atlas_layer: 0,
+                        flags: 5,
+                        extra: [0.0; 4],
+                    });
+                } else if let Some(ref ma) = self.assets.mania {
+                    if let Some(ref ln_seq) = ma.columns.get(exp.column).and_then(|c| c.lighting_n.as_ref()) {
+                        let reg = ln_seq.frame_at(dt, false);
+                        let ea = if dt < 80.0 {
+                            (dt / 80.0) as f32
+                        } else {
+                            1.0 - ((dt - 80.0) / 120.0).clamp(0.0, 1.0) as f32
+                        } * gameplay_alpha;
+                        if ea > 0.005 {
+                            let exp_sc = if skin.ini.version < 2.5 {
+                                1.0
+                            } else {
+                                let w_cfg = mcfg.explosion_width.get(cg.col_in_stage).copied().unwrap_or(0.0);
+                                let ref_w = if w_cfg > 0.0 { w_cfg } else { cg.width_v };
+                                ref_w / ManiaSkinConfig::DEFAULT_COLUMN_SIZE
+                            } * v_scale;
+                            add.push(SpriteInstance {
+                                pos: [cx_px, hit_y_px],
+                                size: [reg.display_width() * exp_sc, reg.display_height() * exp_sc],
+                                origin: [0.5, 0.5],
+                                rotation: 0.0,
+                                uv_rect: reg.uv_rect,
+                                color: [1.0, 1.0, 1.0, ea],
+                                atlas_layer: reg.layer,
+                                flags: 0,
+                                extra: [0.0; 4],
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Hold lighting (`LightingL`) for active or just-released hold notes
+            for (idx, obj) in mania.objects.iter().enumerate() {
+                let ManiaObjectKind::Hold { .. } = obj.kind else {
+                    continue;
+                };
+                let Some(ManiaObjectOutcome::Hold(ho)) = sim.mania_outcomes.get(idx) else {
+                    continue;
+                };
+                if time_ms < obj.start_time - 200.0 || time_ms > obj.end_time + 350.0 {
+                    continue;
+                }
+                let Some((hs, he)) = mania_col_last_interval(&ho.holding_intervals, time_ms) else {
+                    continue;
+                };
+                let la = if time_ms <= he {
+                    ((time_ms - hs) / 80.0).clamp(0.0, 1.0) as f32
+                } else if time_ms <= he + 120.0 {
+                    1.0 - ((time_ms - he) / 120.0).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                } * gameplay_alpha;
+
+                if la <= 0.005 {
+                    continue;
+                }
+                let Some(cg) = cols_geom.get(obj.column) else {
+                    continue;
+                };
+                let cx_px = (cg.x_left_v + cg.width_v * 0.5) * v_scale;
+
+                if is_argon {
+                    let pulse = 1.0 + 0.12 * ((time_ms * 0.025).sin() as f32);
+                    let ac = argon_mania_column_colour(cg.col_in_stage, cg.stage_cols);
+                    let col = lighten(rgba_to_f32(ac, la * 0.72), 0.45);
+                    let w_px = cg.width_v * 1.25 * pulse * v_scale;
+                    let h_px = 34.0 * pulse * v_scale;
+                    add.push(SpriteInstance {
+                        pos: [cx_px, hit_y_px],
+                        size: [w_px, h_px],
+                        origin: [0.5, 0.5],
+                        rotation: 0.0,
+                        uv_rect: [h_px * 0.5, 0.0, h_px * 0.5, 0.0],
+                        color: col,
+                        atlas_layer: 0,
+                        flags: 5,
+                        extra: [0.0; 4],
+                    });
+                } else if let Some(ref ma) = self.assets.mania {
+                    if let Some(ref ll_seq) = ma.columns.get(obj.column).and_then(|c| c.lighting_l.as_ref()) {
+                        let reg = ll_seq.frame_at(time_ms - hs, true);
+                        let ll_sc = if skin.ini.version < 2.5 {
+                            1.0
+                        } else {
+                            let w_cfg = mcfg
+                                .hold_note_light_width
+                                .get(cg.col_in_stage)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let ref_w = if w_cfg > 0.0 { w_cfg } else { cg.width_v };
+                            ref_w / ManiaSkinConfig::DEFAULT_COLUMN_SIZE
+                        } * v_scale;
+                        add.push(SpriteInstance {
+                            pos: [cx_px, hit_y_px],
+                            size: [reg.display_width() * ll_sc, reg.display_height() * ll_sc],
+                            origin: [0.5, 0.5],
+                            rotation: 0.0,
+                            uv_rect: reg.uv_rect,
+                            color: [1.0, 1.0, 1.0, la],
+                            atlas_layer: reg.layer,
+                            flags: 0,
+                            extra: [0.0; 4],
+                        });
+                    }
+                }
+            }
+        }
+        let _ = STABLE_MAGIC_SCALE_FACTOR;
+    }
+
     fn push_result_number(
         &mut self,
         normal: &mut Vec<SpriteInstance>,
@@ -5380,9 +7463,10 @@ fn format_beatmap_attribute(
     let ranked = if beatmap.beatmap_id > 0 { "Ranked" } else { "Local" };
 
     let (eff_ar, eff_od) = beatmap.difficulty.display_ar_od(rate);
+    let cs_label = if beatmap.mode == 3 { "Keys" } else { "CS" };
 
     let attrs: [(&str, &str, String); 14] = [
-        ("{CircleSize}", "CS", fmt_attr_num(beatmap.difficulty.cs as f64)),
+        ("{CircleSize}", cs_label, fmt_attr_num(beatmap.difficulty.cs as f64)),
         ("{HPDrain}", "HP", fmt_attr_num(beatmap.difficulty.hp as f64)),
         ("{Accuracy}", "OD", fmt_attr_num(eff_od)),
         ("{ApproachRate}", "AR", fmt_attr_num(eff_ar)),
@@ -5434,6 +7518,30 @@ fn push_font_string(
     color: [f32; 4],
     max_height: Option<f32>,
 ) {
+    push_font_string_xy(
+        out,
+        font,
+        text,
+        pos,
+        [scale, scale],
+        origin,
+        rotation,
+        color,
+        max_height,
+    );
+}
+
+fn push_font_string_xy(
+    out: &mut Vec<SpriteInstance>,
+    font: &FontAtlasSet,
+    text: &str,
+    pos: Vec2,
+    scale: [f32; 2],
+    origin: [f32; 2],
+    rotation: f32,
+    color: [f32; 4],
+    max_height: Option<f32>,
+) {
     let (total_w, total_h) = font.measure(text, max_height);
     if total_w <= 0.0 || total_h <= 0.0 {
         return;
@@ -5455,14 +7563,14 @@ fn push_font_string(
             }
         }
         // Center of glyph in local unscaled space relative to string origin
-        let lx = (pen_x + gw * 0.5 - origin[0] * total_w) * scale;
-        let ly = (total_h * 0.5 - origin[1] * total_h) * scale;
+        let lx = (pen_x + gw * 0.5 - origin[0] * total_w) * scale[0];
+        let ly = (total_h * 0.5 - origin[1] * total_h) * scale[1];
         let wx = pos.x + lx * cos_r - ly * sin_r;
         let wy = pos.y + lx * sin_r + ly * cos_r;
 
         out.push(SpriteInstance {
             pos: [wx, wy],
-            size: [gw * scale, gh * scale],
+            size: [gw * scale[0], gh * scale[1]],
             origin: [0.5, 0.5],
             rotation,
             uv_rect: reg.uv_rect,
@@ -5476,6 +7584,104 @@ fn push_font_string(
         if i + 1 < chars.len() {
             pen_x -= font.overlap;
         }
+    }
+}
+
+fn judgement_result_colour(kind: JudgementKind, alpha: f32) -> [f32; 4] {
+    match kind {
+        JudgementKind::Perfect => [0.55, 0.92, 1.0, alpha],
+        JudgementKind::Great => [0.40, 0.80, 1.0, alpha],
+        JudgementKind::Good => [0.49, 0.90, 0.25, alpha],
+        JudgementKind::Ok => [0.95, 0.82, 0.22, alpha],
+        JudgementKind::Meh => [0.95, 0.55, 0.20, alpha],
+        JudgementKind::Miss | JudgementKind::HoldBreak => [0.93, 0.22, 0.22, alpha],
+        _ => [0.85, 0.85, 0.85, alpha],
+    }
+}
+
+fn mania_col_held_at(intervals: &[(f64, f64)], time_ms: f64) -> bool {
+    let idx = intervals.partition_point(|&(s, _)| s <= time_ms);
+    if idx == 0 {
+        false
+    } else {
+        time_ms <= intervals[idx - 1].1
+    }
+}
+
+fn mania_col_last_interval(intervals: &[(f64, f64)], time_ms: f64) -> Option<(f64, f64)> {
+    let idx = intervals.partition_point(|&(s, _)| s <= time_ms);
+    if idx == 0 {
+        None
+    } else {
+        Some(intervals[idx - 1])
+    }
+}
+
+fn legacy_doubled_alpha_rgba(c: [u8; 4], alpha_mul: f32) -> [f32; 4] {
+    let a = c[3] as f32 / 255.0;
+    [
+        c[0] as f32 / 255.0,
+        c[1] as f32 / 255.0,
+        c[2] as f32 / 255.0,
+        a * a * alpha_mul,
+    ]
+}
+
+fn legacy_disallow_zero_alpha_rgba(c: [u8; 4], alpha_mul: f32) -> [f32; 4] {
+    let a = if c[3] == 0 { 1.0 } else { c[3] as f32 / 255.0 };
+    [
+        c[0] as f32 / 255.0,
+        c[1] as f32 / 255.0,
+        c[2] as f32 / 255.0,
+        a * alpha_mul,
+    ]
+}
+
+fn mania_judgement_bounce_scale(dt: f64, is_miss: bool) -> f32 {
+    if is_miss {
+        let p = (dt / 100.0).clamp(0.0, 1.0) as f32;
+        1.2 - 0.2 * ease_out_quad(p)
+    } else if dt < 40.0 {
+        0.8 + 0.2 * (dt / 40.0) as f32
+    } else if dt < 80.0 {
+        0.85 - 0.15 * ((dt - 40.0) / 40.0) as f32
+    } else if dt < 180.0 {
+        0.70
+    } else {
+        let p = ((dt - 180.0) / 40.0).clamp(0.0, 1.0) as f32;
+        0.70 - 0.30 * ease_in_quad(p)
+    }
+}
+
+fn mania_timing_snap_colour(timing_points: &[rosu_map::section::timing_points::TimingPoint], time_ms: f64) -> [f32; 3] {
+    if timing_points.is_empty() {
+        return [1.0, 1.0, 1.0];
+    }
+    let idx = timing_points.partition_point(|tp| tp.time <= time_ms);
+    let tp = if idx == 0 { &timing_points[0] } else { &timing_points[idx - 1] };
+    let beat_len = tp.beat_len.max(1.0);
+    let rel = ((time_ms - tp.time) / beat_len).rem_euclid(1.0);
+    let check_div = |div: u32| -> bool {
+        let step = 1.0 / div as f64;
+        let rem = (rel / step).round() * step - rel;
+        rem.abs() * beat_len <= 5.0
+    };
+    if check_div(1) {
+        [0.98, 0.26, 0.26] // 1/1 Red
+    } else if check_div(2) {
+        [0.24, 0.62, 1.0] // 1/2 Blue
+    } else if check_div(3) {
+        [0.72, 0.32, 0.96] // 1/3 Purple
+    } else if check_div(4) {
+        [0.98, 0.84, 0.20] // 1/4 Yellow
+    } else if check_div(6) {
+        [0.96, 0.45, 0.80] // 1/6 Pink
+    } else if check_div(8) {
+        [0.98, 0.56, 0.18] // 1/8 Orange
+    } else if check_div(12) || check_div(16) {
+        [0.25, 0.92, 0.88] // 1/12, 1/16 Cyan
+    } else {
+        [0.52, 0.92, 0.38] // Other Green
     }
 }
 

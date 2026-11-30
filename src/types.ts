@@ -1,4 +1,14 @@
+export type GameMode = 'osu' | 'mania';
+
 export type VideoEncoderKind = 'Auto' | 'Nvenc' | 'Libx264' | 'Qsv' | 'Amf';
+
+export type ManiaScrollDirection = 'skin_default' | 'down' | 'up';
+
+export type ManiaJudgementVisibility =
+  | 'skin_default'
+  | 'show_all'
+  | 'hide_max_only'
+  | 'hide_max_and_300';
 
 export interface EncoderCapabilities {
   ffmpeg_found: boolean;
@@ -66,7 +76,9 @@ export interface OnlineReplayScore {
   mods: string[];
   has_replay: boolean;
   ended_at: string;
+  count_geki?: number;
   count_300: number;
+  count_katu?: number;
   count_100: number;
   count_50: number;
   count_miss: number;
@@ -84,6 +96,7 @@ export interface OnlineUserProfile {
 
 export interface ReplaySummaryDto {
   osr_path: string;
+  mode: number;
   player_name: string;
   beatmap_md5: string;
   played_at_iso: string;
@@ -95,13 +108,17 @@ export interface ReplaySummaryDto {
   clock_rate: number;
   is_legacy_score: boolean;
   frames_count: number;
+  count_geki: number;
   count_300: number;
+  count_katu: number;
   count_100: number;
   count_50: number;
   count_miss: number;
 }
 
 export interface BeatmapSummaryDto {
+  mode: number;
+  key_count: number | null;
   beatmap_set_id: number;
   beatmap_id: number;
   beatmap_dir: string;
@@ -126,7 +143,9 @@ export interface BeatmapSummaryDto {
 }
 
 export interface StatsDto {
+  count_geki: number;
   count_300: number;
+  count_katu: number;
   count_100: number;
   count_50: number;
   count_miss: number;
@@ -164,6 +183,14 @@ export interface RenderConfig {
   hit_lighting: boolean;
   ignore_beatmap_combo_colours: boolean;
   ignore_beatmap_hitsounds: boolean;
+  mania_scroll_speed: number;
+  mania_auto_scroll_speed: boolean;
+  mania_scroll_direction: ManiaScrollDirection;
+  mania_constant_speed: boolean;
+  mania_show_barlines: boolean;
+  mania_judgement_visibility: ManiaJudgementVisibility;
+  mania_timing_based_note_colouring: boolean;
+  mania_stage_offset_x: number;
   music_volume: number;
   hitsound_volume: number;
   end_screen_seconds: number;

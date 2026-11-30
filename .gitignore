@@ -32,3 +32,4 @@ app_config.json
 /target/test_renders/
 preview_*.png
 cli_preview*.png
+!crates/osu-renderer-core/assets/default_legacy_skin.osk

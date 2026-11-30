@@ -6,13 +6,18 @@ use osu_renderer_core::mirrors::{default_cache_root, ensure_beatmap_for_md5};
 use osu_renderer_core::osu_web::{
     OnlineReplayScore, browser_score_download_url, build_oauth_authorize_url,
     download_online_replay_with_token, fetch_client_credentials_token, find_local_osr_for_score,
-    lookup_user_replays, open_url_in_browser, refresh_oauth_token, wait_for_downloaded_osr,
-    wait_for_oauth_callback_and_exchange,
+    lookup_user_replays_for_mode, open_url_in_browser, refresh_oauth_token,
+    wait_for_downloaded_osr, wait_for_oauth_callback_and_exchange,
 };
-use osu_renderer_core::renderer::{RenderConfig, RenderProgress, ReplayRenderer};
+use osu_renderer_core::renderer::{
+    ManiaJudgementVisibility, ManiaScrollDirection, RenderConfig, RenderProgress, ReplayRenderer,
+};
 use osu_renderer_core::replay::ParsedReplay;
 use osu_renderer_core::simulation::{SimulationResult, simulate_replay};
-use osu_renderer_core::skin::{DEFAULT_SKIN_PATH, SkinPackage};
+use osu_renderer_core::skin::{
+    BUILTIN_ARGON_PRO_SKIN_ID, BUILTIN_ARGON_SKIN_ID, BUILTIN_CLASSIC_SKIN_ID, DEFAULT_SKIN_PATH,
+    SkinPackage,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
@@ -23,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 #[command(
     name = "tfgosu-cli",
     version,
-    about = "TFGosu Renderer CLI — GPU (wgpu 4x MSAA + 2x SSAA) osu!standard replay video & preview renderer"
+    about = "TFGosu Renderer CLI — GPU (wgpu 4x MSAA + 2x SSAA) osu!standard & osu!mania replay video & preview renderer"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -77,6 +82,9 @@ enum Commands {
         /// osu! username or user ID
         #[arg(short, long)]
         user: String,
+        /// Game mode (osu or mania)
+        #[arg(short, long, value_enum, default_value_t = GameModeArg::Osu)]
+        mode: GameModeArg,
         /// Score category filter
         #[arg(short, long, value_enum, default_value_t = ScoreCategory::All)]
         category: ScoreCategory,
@@ -157,6 +165,57 @@ enum Commands {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum GameModeArg {
+    Osu,
+    Mania,
+}
+
+impl GameModeArg {
+    fn as_api_str(self) -> &'static str {
+        match self {
+            GameModeArg::Osu => "osu",
+            GameModeArg::Mania => "mania",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ManiaScrollDirArg {
+    Skin,
+    Down,
+    Up,
+}
+
+impl From<ManiaScrollDirArg> for ManiaScrollDirection {
+    fn from(v: ManiaScrollDirArg) -> Self {
+        match v {
+            ManiaScrollDirArg::Skin => ManiaScrollDirection::SkinDefault,
+            ManiaScrollDirArg::Down => ManiaScrollDirection::Down,
+            ManiaScrollDirArg::Up => ManiaScrollDirection::Up,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ManiaJudgementVisArg {
+    Skin,
+    All,
+    HideMax,
+    HideMax300,
+}
+
+impl From<ManiaJudgementVisArg> for ManiaJudgementVisibility {
+    fn from(v: ManiaJudgementVisArg) -> Self {
+        match v {
+            ManiaJudgementVisArg::Skin => ManiaJudgementVisibility::SkinDefault,
+            ManiaJudgementVisArg::All => ManiaJudgementVisibility::ShowAll,
+            ManiaJudgementVisArg::HideMax => ManiaJudgementVisibility::HideMaxOnly,
+            ManiaJudgementVisArg::HideMax300 => ManiaJudgementVisibility::HideMaxAnd300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum ScoreCategory {
     All,
     Best,
@@ -211,6 +270,10 @@ struct ReplaySourceArgs {
     /// osu! username or user ID to look up scores from
     #[arg(short, long)]
     user: Option<String>,
+
+    /// Game mode when looking up online scores (--user)
+    #[arg(long, value_enum, default_value_t = GameModeArg::Osu)]
+    mode: GameModeArg,
 
     /// Specific online score ID to load/download (used with --user or directly)
     #[arg(long)]
@@ -388,6 +451,50 @@ struct RenderSettingsArgs {
     /// Allow beatmap custom hitsounds
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "ignore_beatmap_hitsounds")]
     no_ignore_beatmap_hitsounds: bool,
+
+    /// [osu!mania] Scroll speed (1.0..40.0, osu!lazer scale where 8 = 1435ms)
+    #[arg(long)]
+    scroll_speed: Option<f32>,
+
+    /// [osu!mania] Use scroll speed from replay mods when present
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_auto_scroll_speed")]
+    auto_scroll_speed: bool,
+    /// [osu!mania] Always use --scroll-speed even if replay mods contain a speed setting
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "auto_scroll_speed")]
+    no_auto_scroll_speed: bool,
+
+    /// [osu!mania] Scroll direction override (skin, down, up)
+    #[arg(long, value_enum)]
+    scroll_direction: Option<ManiaScrollDirArg>,
+
+    /// [osu!mania] Constant scroll speed (ignore SV multipliers)
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_constant_speed")]
+    constant_speed: bool,
+    /// [osu!mania] Enable SV scroll multipliers from beatmap
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "constant_speed")]
+    no_constant_speed: bool,
+
+    /// [osu!mania] Show measure barlines
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_barlines")]
+    barlines: bool,
+    /// [osu!mania] Hide measure barlines
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "barlines")]
+    no_barlines: bool,
+
+    /// [osu!mania] Judgement visibility policy (skin, all, hide-max, hide-max300)
+    #[arg(long, value_enum)]
+    judgement_visibility: Option<ManiaJudgementVisArg>,
+
+    /// [osu!mania] Colour notes by rhythm snap (1/1, 1/2, 1/3, 1/4...)
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_timing_colors")]
+    timing_colors: bool,
+    /// [osu!mania] Use skin column colours instead of rhythm snap colours
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "timing_colors")]
+    no_timing_colors: bool,
+
+    /// [osu!mania] Horizontal stage X offset in 768p virtual pixels (-400..+400)
+    #[arg(long, allow_hyphen_values = true)]
+    stage_offset_x: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -560,6 +667,39 @@ impl RenderSettingsArgs {
             cfg.ignore_beatmap_hitsounds,
         );
 
+        if let Some(sp) = self.scroll_speed {
+            cfg.mania_scroll_speed = sp.clamp(1.0, 40.0);
+        }
+        cfg.mania_auto_scroll_speed = resolve_bool_override(
+            self.auto_scroll_speed,
+            self.no_auto_scroll_speed,
+            cfg.mania_auto_scroll_speed,
+        );
+        if let Some(dir) = self.scroll_direction {
+            cfg.mania_scroll_direction = dir.into();
+        }
+        cfg.mania_constant_speed = resolve_bool_override(
+            self.constant_speed,
+            self.no_constant_speed,
+            cfg.mania_constant_speed,
+        );
+        cfg.mania_show_barlines = resolve_bool_override(
+            self.barlines,
+            self.no_barlines,
+            cfg.mania_show_barlines,
+        );
+        if let Some(jv) = self.judgement_visibility {
+            cfg.mania_judgement_visibility = jv.into();
+        }
+        cfg.mania_timing_based_note_colouring = resolve_bool_override(
+            self.timing_colors,
+            self.no_timing_colors,
+            cfg.mania_timing_based_note_colouring,
+        );
+        if let Some(ox) = self.stage_offset_x {
+            cfg.mania_stage_offset_x = ox.clamp(-400.0, 400.0);
+        }
+
         if let Some(ref save_p) = self.save_config {
             if let Some(parent) = save_p.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -578,11 +718,25 @@ fn load_skin(skin_arg: Option<&str>, cache_root: Option<&Path>) -> Result<SkinPa
         if trimmed.eq_ignore_ascii_case("builtin") || trimmed.eq_ignore_ascii_case("argon") {
             return Ok(SkinPackage::builtin_argon());
         }
+        if trimmed.eq_ignore_ascii_case("argon-pro") || trimmed.eq_ignore_ascii_case("argon_pro") {
+            return Ok(SkinPackage::builtin_argon_pro());
+        }
+        if trimmed.eq_ignore_ascii_case("classic")
+            || trimmed.eq_ignore_ascii_case("default-legacy")
+            || trimmed.eq_ignore_ascii_case("legacy")
+        {
+            return Ok(SkinPackage::builtin_classic());
+        }
         return SkinPackage::load(trimmed);
     }
 
     let app_cfg = load_shared_config(cache_root);
-    if !app_cfg.selected_skin_path.is_empty() && Path::new(&app_cfg.selected_skin_path).exists() {
+    if !app_cfg.selected_skin_path.is_empty()
+        && (matches!(
+            app_cfg.selected_skin_path.as_str(),
+            BUILTIN_CLASSIC_SKIN_ID | BUILTIN_ARGON_SKIN_ID | BUILTIN_ARGON_PRO_SKIN_ID
+        ) || Path::new(&app_cfg.selected_skin_path).exists())
+    {
         if let Ok(s) = SkinPackage::load(&app_cfg.selected_skin_path) {
             return Ok(s);
         }
@@ -590,7 +744,7 @@ fn load_skin(skin_arg: Option<&str>, cache_root: Option<&Path>) -> Result<SkinPa
     if Path::new(DEFAULT_SKIN_PATH).exists() {
         return SkinPackage::load(DEFAULT_SKIN_PATH);
     }
-    Ok(SkinPackage::builtin_argon())
+    Ok(SkinPackage::builtin_classic())
 }
 
 struct PreparedCliSession {
@@ -616,15 +770,16 @@ fn resolve_replay_path(source: &ReplaySourceArgs) -> Result<(PathBuf, Option<u64
     scan_dirs.extend(source.scan_dirs.iter().cloned());
 
     let mut chosen_score: Option<OnlineReplayScore> = None;
+    let mode_str = source.mode.as_api_str();
     let target_score_id = if let Some(sid) = source.score_id {
         if let Some(ref user) = source.user {
-            if let Ok(profile) = lookup_user_replays(user, &scan_dirs) {
+            if let Ok(profile) = lookup_user_replays_for_mode(user, mode_str, &scan_dirs) {
                 chosen_score = profile.scores.into_iter().find(|s| s.score_id == sid);
             }
         }
         sid
     } else if let Some(ref user) = source.user {
-        let profile = lookup_user_replays(user, &scan_dirs)?;
+        let profile = lookup_user_replays_for_mode(user, mode_str, &scan_dirs)?;
         let filtered: Vec<OnlineReplayScore> = profile
             .scores
             .into_iter()
@@ -742,8 +897,11 @@ fn resolve_replay_path(source: &ReplaySourceArgs) -> Result<(PathBuf, Option<u64
 fn prepare_cli_session(source: &ReplaySourceArgs) -> Result<PreparedCliSession> {
     let (osr_path, bms_hint) = resolve_replay_path(source)?;
     let replay = ParsedReplay::from_file(&osr_path)?;
-    if replay.mode != 0 {
-        bail!("Only osu!standard (mode 0) replays are supported (got mode {})", replay.mode);
+    if replay.mode != 0 && replay.mode != 3 {
+        bail!(
+            "Only osu!standard (mode 0) and osu!mania (mode 3) replays are supported (got mode {})",
+            replay.mode
+        );
     }
 
     let (osu_file_path, beatmap_dir) = if let Some(ref local_osu) = source.osu_file {
@@ -761,7 +919,8 @@ fn prepare_cli_session(source: &ReplaySourceArgs) -> Result<PreparedCliSession> 
         (resolved.osu_file_path, resolved.beatmap_dir)
     };
 
-    let beatmap = ProcessedBeatmap::from_osu_file(&osu_file_path, &replay.mods)?;
+    let beatmap =
+        ProcessedBeatmap::from_osu_file_for_mode(&osu_file_path, &replay.mods, Some(replay.mode))?;
     let sim = simulate_replay(&beatmap, &replay);
     Ok(PreparedCliSession {
         osr_path,
@@ -997,6 +1156,7 @@ fn cmd_preview(
 
 fn cmd_lookup(
     user: &str,
+    mode: GameModeArg,
     category: ScoreCategory,
     limit: usize,
     extra_scan_dirs: Vec<PathBuf>,
@@ -1008,7 +1168,7 @@ fn cmd_lookup(
         .map(PathBuf::from)
         .collect();
     scan_dirs.extend(extra_scan_dirs);
-    let mut profile = lookup_user_replays(user, &scan_dirs)?;
+    let mut profile = lookup_user_replays_for_mode(user, mode.as_api_str(), &scan_dirs)?;
     profile.scores.retain(|s| category.matches(&s.category));
     if profile.scores.len() > limit {
         profile.scores.truncate(limit);
@@ -1066,6 +1226,7 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
         if json_out {
             let val = serde_json::json!({
                 "osr_path": osr_path.to_string_lossy(),
+                "mode": r.mode,
                 "player": r.player_name,
                 "beatmap_md5": r.beatmap_md5,
                 "score": r.total_score,
@@ -1073,12 +1234,18 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 "rank": r.effective_rank(),
                 "max_combo": r.max_combo,
                 "mods": r.mods.acronyms,
+                "count_geki": r.count_geki,
+                "count_300": r.count_300,
+                "count_katu": r.count_katu,
+                "count_100": r.count_100,
+                "count_50": r.count_50,
+                "count_miss": r.count_miss,
                 "frames": r.raw_frames.len(),
                 "played_at": r.played_at_iso,
             });
             println!("{}", serde_json::to_string_pretty(&val)?);
         } else {
-            println!("Replay: {}", osr_path.display());
+            println!("Replay: {} (mode={})", osr_path.display(), r.mode);
             println!("Player: {} | Date: {}", r.player_name, r.played_at_iso);
             println!("Beatmap MD5: {}", r.beatmap_md5);
             println!(
@@ -1089,10 +1256,17 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 r.max_combo,
                 r.mods.acronyms
             );
-            println!(
-                "Counts: 300={} 100={} 50={} Miss={} | Frames: {}",
-                r.count_300, r.count_100, r.count_50, r.count_miss, r.raw_frames.len()
-            );
+            if r.mode == 3 {
+                println!(
+                    "Counts: MAX={} 300={} 200={} 100={} 50={} Miss={} | Frames: {}",
+                    r.count_geki, r.count_300, r.count_katu, r.count_100, r.count_50, r.count_miss, r.raw_frames.len()
+                );
+            } else {
+                println!(
+                    "Counts: 300={} 100={} 50={} Miss={} | Frames: {}",
+                    r.count_300, r.count_100, r.count_50, r.count_miss, r.raw_frames.len()
+                );
+            }
         }
         return Ok(());
     }
@@ -1118,6 +1292,7 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 "has_storyboard": sess.beatmap.has_storyboard(),
             },
             "stats": {
+                "mode": sess.beatmap.mode,
                 "pp": sess.sim.final_stats.pp,
                 "star_rating": sess.sim.final_stats.star_rating,
                 "accuracy": sess.sim.final_stats.accuracy,
@@ -1125,7 +1300,9 @@ fn cmd_inspect(source: ReplaySourceArgs, no_beatmap: bool, json_out: bool) -> Re
                 "score": sess.sim.final_stats.total_score,
                 "max_combo": sess.sim.final_stats.max_combo,
                 "unstable_rate": sess.sim.final_stats.unstable_rate,
+                "count_geki": sess.sim.final_stats.count_geki,
                 "count_300": sess.sim.final_stats.count_300,
+                "count_katu": sess.sim.final_stats.count_katu,
                 "count_100": sess.sim.final_stats.count_100,
                 "count_50": sess.sim.final_stats.count_50,
                 "count_miss": sess.sim.final_stats.count_miss,
@@ -1263,11 +1440,12 @@ fn main() -> Result<()> {
         } => cmd_preview(source, render, output, time_ms, progress, end_screen_frame),
         Commands::Lookup {
             user,
+            mode,
             category,
             limit,
             scan_dirs,
             json,
-        } => cmd_lookup(&user, category, limit, scan_dirs, json),
+        } => cmd_lookup(&user, mode, category, limit, scan_dirs, json),
         Commands::Inspect {
             source,
             no_beatmap,

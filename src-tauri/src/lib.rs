@@ -6,13 +6,16 @@ use osu_renderer_core::mirrors::{ResolvedBeatmapFiles, default_cache_root, ensur
 use osu_renderer_core::osu_web::{
     OnlineUserProfile, browser_score_download_url, build_oauth_authorize_url,
     download_online_replay_with_token, fetch_client_credentials_token, find_local_osr_for_score,
-    lookup_user_replays, open_url_in_browser, refresh_oauth_token, wait_for_downloaded_osr,
+    lookup_user_replays_for_mode, open_url_in_browser, refresh_oauth_token, wait_for_downloaded_osr,
     wait_for_oauth_callback_and_exchange,
 };
 use osu_renderer_core::renderer::{RenderConfig, RenderProgress, ReplayRenderer};
 use osu_renderer_core::replay::ParsedReplay;
 use osu_renderer_core::simulation::{FinalScoreStats, SimulationResult, simulate_replay};
-use osu_renderer_core::skin::{DEFAULT_SKIN_PATH, SkinPackage, SkinSummary};
+use osu_renderer_core::skin::{
+    BUILTIN_ARGON_PRO_SKIN_ID, BUILTIN_ARGON_SKIN_ID, BUILTIN_CLASSIC_SKIN_ID, DEFAULT_SKIN_PATH,
+    SkinPackage, SkinSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,6 +159,7 @@ pub struct AppInitPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaySummaryDto {
     pub osr_path: String,
+    pub mode: u8,
     pub player_name: String,
     pub beatmap_md5: String,
     pub played_at_iso: String,
@@ -167,7 +171,9 @@ pub struct ReplaySummaryDto {
     pub clock_rate: f64,
     pub is_legacy_score: bool,
     pub frames_count: usize,
+    pub count_geki: u16,
     pub count_300: u16,
+    pub count_katu: u16,
     pub count_100: u16,
     pub count_50: u16,
     pub count_miss: u16,
@@ -175,6 +181,8 @@ pub struct ReplaySummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BeatmapSummaryDto {
+    pub mode: u8,
+    pub key_count: Option<u32>,
     pub beatmap_set_id: u64,
     pub beatmap_id: i32,
     pub beatmap_dir: String,
@@ -200,7 +208,9 @@ pub struct BeatmapSummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsDto {
+    pub count_geki: u32,
     pub count_300: u32,
+    pub count_katu: u32,
     pub count_100: u32,
     pub count_50: u32,
     pub count_miss: u32,
@@ -217,7 +227,9 @@ pub struct StatsDto {
 impl From<&FinalScoreStats> for StatsDto {
     fn from(s: &FinalScoreStats) -> Self {
         Self {
+            count_geki: s.count_geki,
             count_300: s.count_300,
+            count_katu: s.count_katu,
             count_100: s.count_100,
             count_50: s.count_50,
             count_miss: s.count_miss,
@@ -276,6 +288,7 @@ struct PreparedSession {
 struct CachedPreviewRenderer {
     skin_path: String,
     beatmap_md5: String,
+    mode: u8,
     ignore_beatmap_colors: bool,
     width: u32,
     height: u32,
@@ -295,12 +308,16 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         let cfg = load_stored_config();
-        let initial_skin = if Path::new(&cfg.selected_skin_path).exists() {
+        let is_builtin = matches!(
+            cfg.selected_skin_path.as_str(),
+            BUILTIN_CLASSIC_SKIN_ID | BUILTIN_ARGON_SKIN_ID | BUILTIN_ARGON_PRO_SKIN_ID
+        );
+        let initial_skin = if is_builtin || Path::new(&cfg.selected_skin_path).exists() {
             SkinPackage::load(&cfg.selected_skin_path).ok().map(Arc::new)
         } else if Path::new(DEFAULT_SKIN_PATH).exists() {
             SkinPackage::load(DEFAULT_SKIN_PATH).ok().map(Arc::new)
         } else {
-            Some(Arc::new(SkinPackage::builtin_argon()))
+            Some(Arc::new(SkinPackage::builtin_classic()))
         };
         Self {
             config: Mutex::new(cfg),
@@ -316,6 +333,20 @@ impl AppState {
 fn discover_skins(cfg: &StoredAppConfig) -> Vec<SkinListEntry> {
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
+
+    for (id, label) in [
+        (BUILTIN_CLASSIC_SKIN_ID, "osu! \"classic\" (встроенный lazer default)"),
+        (BUILTIN_ARGON_SKIN_ID, "osu! \"argon\" (встроенный lazer)"),
+        (BUILTIN_ARGON_PRO_SKIN_ID, "osu! \"argon\" pro (встроенный lazer)"),
+    ] {
+        seen.insert(id.to_ascii_lowercase());
+        entries.push(SkinListEntry {
+            path: id.to_string(),
+            name: label.to_string(),
+            is_osk: false,
+            is_default: false,
+        });
+    }
 
     let push_entry = |path: &Path, entries: &mut Vec<SkinListEntry>, seen: &mut std::collections::HashSet<String>| {
         let norm = path.to_string_lossy().into_owned();
@@ -358,7 +389,12 @@ fn discover_skins(cfg: &StoredAppConfig) -> Vec<SkinListEntry> {
                     {
                         push_entry(&p, &mut entries, &mut seen);
                     }
-                } else if p.is_dir() && (p.join("skin.ini").is_file() || p.join("hitcircle.png").is_file()) {
+                } else if p.is_dir()
+                    && (p.join("skin.ini").is_file()
+                        || p.join("skininfo.json").is_file()
+                        || p.join("hitcircle.png").is_file()
+                        || p.join("mania-note1.png").is_file())
+                {
                     push_entry(&p, &mut entries, &mut seen);
                 }
             }
@@ -420,13 +456,16 @@ fn prepare_session_blocking(
     output_dir: String,
 ) -> Result<(PreparedSession, PreparedSessionPayload)> {
     let replay = ParsedReplay::from_file(&osr_path)?;
-    if replay.mode != 0 {
-        anyhow::bail!("Поддерживается только режим osu!standard (найден mode={})", replay.mode);
+    if replay.mode != 0 && replay.mode != 3 {
+        anyhow::bail!(
+            "Поддерживаются только режимы osu!standard (mode=0) и osu!mania (mode=3), найден mode={}",
+            replay.mode
+        );
     }
 
     let resolved = ensure_beatmap_for_md5(&replay.beatmap_md5, beatmapset_id, None)
         .with_context(|| format!("Не удалось найти/скачать карту с зеркал для MD5 {}", replay.beatmap_md5))?;
-    let bm = ProcessedBeatmap::from_osu_file(&resolved.osu_file_path, &replay.mods)?;
+    let bm = ProcessedBeatmap::from_osu_file_for_mode(&resolved.osu_file_path, &replay.mods, Some(replay.mode))?;
     let sim = simulate_replay(&bm, &replay);
     let suggested = build_suggested_output(&output_dir, &replay, &bm);
     let bg_url = load_bg_data_url(&resolved.beatmap_dir, &bm.background_file);
@@ -434,10 +473,17 @@ fn prepare_session_blocking(
         && osu_renderer_core::beatmap::resolve_asset_path(&resolved.beatmap_dir, &bm.video_file).is_some();
 
     let (eff_ar, eff_od) = bm.difficulty.display_ar_od(replay.mods.clock_rate);
+    let objects_count = if bm.mode == 3 {
+        bm.mania.as_ref().map(|m| m.objects.len()).unwrap_or(0)
+    } else {
+        bm.objects.len()
+    };
+    let key_count = bm.mania.as_ref().map(|m| m.total_columns as u32);
 
     let payload = PreparedSessionPayload {
         replay: ReplaySummaryDto {
             osr_path: osr_path.clone(),
+            mode: replay.mode,
             player_name: replay.player_name.clone(),
             beatmap_md5: replay.beatmap_md5.clone(),
             played_at_iso: replay.played_at_iso.clone(),
@@ -449,12 +495,16 @@ fn prepare_session_blocking(
             clock_rate: replay.mods.clock_rate,
             is_legacy_score: replay.is_legacy_score,
             frames_count: replay.raw_frames.len(),
+            count_geki: replay.count_geki,
             count_300: replay.count_300,
+            count_katu: replay.count_katu,
             count_100: replay.count_100,
             count_50: replay.count_50,
             count_miss: replay.count_miss,
         },
         beatmap: BeatmapSummaryDto {
+            mode: bm.mode,
+            key_count,
             beatmap_set_id: resolved.beatmap_set_id,
             beatmap_id: bm.beatmap_id,
             beatmap_dir: resolved.beatmap_dir.to_string_lossy().into_owned(),
@@ -468,7 +518,7 @@ fn prepare_session_blocking(
             od: bm.difficulty.od,
             effective_od: eff_od as f32,
             hp: bm.difficulty.hp,
-            objects_count: bm.objects.len(),
+            objects_count,
             gameplay_start_ms: bm.gameplay_start_time(),
             first_object_ms: bm.first_object_time,
             last_object_end_ms: bm.last_object_end_time,
@@ -537,6 +587,7 @@ async fn load_osr_and_beatmap(
 async fn lookup_user_replays_cmd(
     state: State<'_, AppState>,
     username: String,
+    mode: Option<String>,
 ) -> Result<OnlineUserProfile, String> {
     let scan_paths: Vec<PathBuf> = {
         let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
@@ -545,7 +596,8 @@ async fn lookup_user_replays_cmd(
         cfg.scan_dirs.iter().map(PathBuf::from).collect()
     };
 
-    tokio::task::spawn_blocking(move || lookup_user_replays(&username, &scan_paths))
+    let mode_str = mode.unwrap_or_else(|| "osu".to_string());
+    tokio::task::spawn_blocking(move || lookup_user_replays_for_mode(&username, &mode_str, &scan_paths))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -974,11 +1026,20 @@ async fn render_preview_frame_cmd(
         bm.last_object_end_time + 1000.0 + (config.end_screen_seconds * 500.0).min(2800.0)
     } else {
         time_ms.unwrap_or_else(|| {
-            let idx = bm.objects.len() / 3;
-            bm.objects
-                .get(idx)
-                .map(|o| o.start_time + 40.0)
-                .unwrap_or(bm.first_object_time + 500.0)
+            if let Some(ref mania) = bm.mania {
+                let idx = mania.objects.len() / 3;
+                mania
+                    .objects
+                    .get(idx)
+                    .map(|o| o.start_time + 40.0)
+                    .unwrap_or(bm.first_object_time + 500.0)
+            } else {
+                let idx = bm.objects.len() / 3;
+                bm.objects
+                    .get(idx)
+                    .map(|o| o.start_time + 40.0)
+                    .unwrap_or(bm.first_object_time + 500.0)
+            }
         })
     };
 
@@ -991,6 +1052,7 @@ async fn render_preview_frame_cmd(
             Some(c)
                 if c.skin_path == skin_path_str
                     && c.beatmap_md5 == bm_md5
+                    && c.mode == bm.mode
                     && c.ignore_beatmap_colors == config.ignore_beatmap_combo_colours
                     && c.width == prev_w
                     && c.height == prev_h
@@ -1003,6 +1065,7 @@ async fn render_preview_frame_cmd(
                 CachedPreviewRenderer {
                     skin_path: skin_path_str,
                     beatmap_md5: bm_md5,
+                    mode: bm.mode,
                     ignore_beatmap_colors: config.ignore_beatmap_combo_colours,
                     width: prev_w,
                     height: prev_h,

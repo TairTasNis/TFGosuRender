@@ -54,6 +54,13 @@ pub struct ReplayFrame {
     pub buttons: ReplayButtonState,
 }
 
+impl ReplayFrame {
+    /// Returns the bitmask of active columns for `osu!mania` replays (`ManiaReplayFrame`).
+    pub fn mania_active_columns(&self) -> u32 {
+        (self.x.round() as i32).max(0) as u32
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthPoint {
     pub time: f64,
@@ -116,6 +123,28 @@ pub struct ParsedMods {
     pub classic_note_lock: bool,
     pub mirror_horizontal: bool,
     pub mirror_vertical: bool,
+    #[serde(default)]
+    pub fade_in: bool,
+    #[serde(default)]
+    pub random: bool,
+    #[serde(default)]
+    pub dual_stages: bool,
+    #[serde(default)]
+    pub constant_speed: bool,
+    #[serde(default)]
+    pub hold_off: bool,
+    #[serde(default)]
+    pub no_release: bool,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub cover: bool,
+    #[serde(default)]
+    pub cover_amount: f32,
+    #[serde(default)]
+    pub mania_key_mod: Option<u32>,
+    #[serde(default)]
+    pub mania_scroll_speed: Option<f32>,
     pub da_ar: Option<f32>,
     pub da_cs: Option<f32>,
     pub da_od: Option<f32>,
@@ -154,6 +183,17 @@ impl ParsedMods {
         let mut classic_note_lock = is_legacy_score;
         let mut mirror_horizontal = false;
         let mut mirror_vertical = false;
+        let mut fade_in = false;
+        let mut random = false;
+        let mut dual_stages = false;
+        let mut constant_speed = false;
+        let mut hold_off = false;
+        let mut no_release = false;
+        let mut invert = false;
+        let mut cover = false;
+        let mut cover_amount = 0.0_f32;
+        let mut mania_key_mod = None;
+        let mut mania_scroll_speed = None;
         let mut da_ar = None;
         let mut da_cs = None;
         let mut da_od = None;
@@ -170,6 +210,9 @@ impl ParsedMods {
             for m in entries {
                 let acr = m.acronym.as_str();
                 acronyms.push(acr.to_string());
+                if let Some(ss) = m.settings.get("scroll_speed").and_then(|v| v.as_f64()) {
+                    mania_scroll_speed = Some((ss as f32).clamp(1.0, 40.0));
+                }
                 match acr {
                     "EZ" => {
                         easy = true;
@@ -254,6 +297,10 @@ impl ParsedMods {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                     }
+                    "FI" => {
+                        fade_in = true;
+                        rosu_bits |= 1 << 20;
+                    }
                     "FL" => {
                         flashlight = true;
                         rosu_bits |= 1 << 10;
@@ -293,6 +340,7 @@ impl ParsedMods {
                             .get("reflection")
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
+                        rosu_bits |= 1 << 30;
                         if axis == 1 {
                             mirror_vertical = true;
                         } else if axis == 2 {
@@ -301,6 +349,73 @@ impl ParsedMods {
                         } else {
                             mirror_horizontal = true;
                         }
+                    }
+                    "RD" => {
+                        random = true;
+                        rosu_bits |= 1 << 21;
+                    }
+                    "DS" | "2P" => {
+                        dual_stages = true;
+                        rosu_bits |= 1 << 24;
+                    }
+                    "CS" => {
+                        constant_speed = true;
+                    }
+                    "HO" => {
+                        hold_off = true;
+                    }
+                    "NR" => {
+                        no_release = true;
+                    }
+                    "IN" => {
+                        invert = true;
+                    }
+                    "CO" => {
+                        cover = true;
+                        cover_amount = m
+                            .settings
+                            .get("coverage")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.5) as f32;
+                    }
+                    "1K" => {
+                        mania_key_mod = Some(1);
+                        rosu_bits |= 1 << 26;
+                    }
+                    "2K" => {
+                        mania_key_mod = Some(2);
+                        rosu_bits |= 1 << 28;
+                    }
+                    "3K" => {
+                        mania_key_mod = Some(3);
+                        rosu_bits |= 1 << 27;
+                    }
+                    "4K" => {
+                        mania_key_mod = Some(4);
+                        rosu_bits |= 1 << 15;
+                    }
+                    "5K" => {
+                        mania_key_mod = Some(5);
+                        rosu_bits |= 1 << 16;
+                    }
+                    "6K" => {
+                        mania_key_mod = Some(6);
+                        rosu_bits |= 1 << 17;
+                    }
+                    "7K" => {
+                        mania_key_mod = Some(7);
+                        rosu_bits |= 1 << 18;
+                    }
+                    "8K" => {
+                        mania_key_mod = Some(8);
+                        rosu_bits |= 1 << 19;
+                    }
+                    "9K" => {
+                        mania_key_mod = Some(9);
+                        rosu_bits |= 1 << 25;
+                    }
+                    "10K" => {
+                        mania_key_mod = Some(10);
                     }
                     "DA" => {
                         da_ar = m.settings.get("approach_rate").and_then(|v| v.as_f64()).map(|v| v as f32);
@@ -326,7 +441,20 @@ impl ParsedMods {
                 (1 << 12, "SO"),
                 (1 << 13, "AP"),
                 (1 << 14, "PF"),
+                (1 << 26, "1K"),
+                (1 << 28, "2K"),
+                (1 << 27, "3K"),
+                (1 << 15, "4K"),
+                (1 << 16, "5K"),
+                (1 << 17, "6K"),
+                (1 << 18, "7K"),
+                (1 << 19, "8K"),
+                (1 << 25, "9K"),
+                (1 << 20, "FI"),
+                (1 << 21, "RD"),
+                (1 << 24, "DS"),
                 (1 << 29, "SV2"),
+                (1 << 30, "MR"),
             ];
             for (bit, name) in map {
                 if (legacy_bits & bit) != 0 {
@@ -353,11 +481,32 @@ impl ParsedMods {
             double_time = (legacy_bits & (1 << 6)) != 0 || nightcore;
             adjust_pitch = nightcore;
             hidden = (legacy_bits & (1 << 3)) != 0;
+            fade_in = (legacy_bits & (1 << 20)) != 0;
+            random = (legacy_bits & (1 << 21)) != 0;
+            dual_stages = (legacy_bits & (1 << 24)) != 0;
+            mirror_horizontal = (legacy_bits & (1 << 30)) != 0;
             flashlight = (legacy_bits & (1 << 10)) != 0;
             spun_out = (legacy_bits & (1 << 12)) != 0;
             relax = (legacy_bits & (1 << 7)) != 0;
             autopilot = (legacy_bits & (1 << 13)) != 0;
             score_v2 = (legacy_bits & (1 << 29)) != 0;
+            let key_bits = [
+                (1 << 26, 1),
+                (1 << 28, 2),
+                (1 << 27, 3),
+                (1 << 15, 4),
+                (1 << 16, 5),
+                (1 << 17, 6),
+                (1 << 18, 7),
+                (1 << 19, 8),
+                (1 << 25, 9),
+            ];
+            for (bit, k) in key_bits {
+                if (legacy_bits & bit) != 0 {
+                    mania_key_mod = Some(k);
+                    break;
+                }
+            }
             if double_time {
                 clock_rate = 1.5;
             } else if half_time {
@@ -391,6 +540,17 @@ impl ParsedMods {
             classic_note_lock,
             mirror_horizontal,
             mirror_vertical,
+            fade_in,
+            random,
+            dual_stages,
+            constant_speed,
+            hold_off,
+            no_release,
+            invert,
+            cover,
+            cover_amount,
+            mania_key_mod,
+            mania_scroll_speed,
             da_ar,
             da_cs,
             da_od,
@@ -478,6 +638,26 @@ impl ParsedMods {
             } else {
                 0.96
             };
+        }
+        mult
+    }
+
+    pub fn mania_score_multiplier(&self) -> f64 {
+        let mut mult = 1.0;
+        if self.easy {
+            mult *= 0.5;
+        }
+        if self.no_fail {
+            mult *= 0.5;
+        }
+        if self.half_time || self.daycore {
+            mult *= 0.5;
+        }
+        if self.constant_speed || self.hold_off {
+            mult *= 0.9;
+        }
+        if self.no_release {
+            mult *= 0.9;
         }
         mult
     }
@@ -742,8 +922,8 @@ impl ParsedReplay {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut c = OsrCursor::new(bytes);
         let mode = c.read_u8()?;
-        if mode != 0 {
-            bail!("Only osu!standard (mode 0) replays are supported (got mode {mode})");
+        if mode != 0 && mode != 3 {
+            bail!("Supported game modes are osu!standard (mode 0) and osu!mania (mode 3), got mode {mode}");
         }
         let version = c.read_u32()?;
         let is_legacy_score = version < FIRST_LAZER_VERSION;
@@ -834,6 +1014,40 @@ impl ParsedReplay {
     }
 
     pub fn accuracy_percent(&self) -> f64 {
+        if self.mode == 3 {
+            let (n320, n300, n200, n100, n50, nmiss) = if let Some(ref info) = self.lazer_info {
+                (
+                    *info.statistics.get("perfect").unwrap_or(&(self.count_geki as u32)) as f64,
+                    *info.statistics.get("great").unwrap_or(&(self.count_300 as u32)) as f64,
+                    *info.statistics.get("good").unwrap_or(&(self.count_katu as u32)) as f64,
+                    *info.statistics.get("ok").unwrap_or(&(self.count_100 as u32)) as f64,
+                    *info.statistics.get("meh").unwrap_or(&(self.count_50 as u32)) as f64,
+                    *info.statistics.get("miss").unwrap_or(&(self.count_miss as u32)) as f64,
+                )
+            } else {
+                (
+                    self.count_geki as f64,
+                    self.count_300 as f64,
+                    self.count_katu as f64,
+                    self.count_100 as f64,
+                    self.count_50 as f64,
+                    self.count_miss as f64,
+                )
+            };
+            let total = n320 + n300 + n200 + n100 + n50 + nmiss;
+            if total <= 0.0 {
+                return 100.0;
+            }
+            let w_perf = if self.mods.classic && !self.mods.score_v2 {
+                300.0
+            } else {
+                305.0
+            };
+            let num = w_perf * n320 + 300.0 * n300 + 200.0 * n200 + 100.0 * n100 + 50.0 * n50;
+            let den = w_perf * total;
+            return (num / den) * 100.0;
+        }
+
         if let Some(ref info) = self.lazer_info {
             let n300 = *info.statistics.get("great").unwrap_or(&(self.count_300 as u32)) as f64;
             let n100 = *info.statistics.get("ok").unwrap_or(&(self.count_100 as u32)) as f64;
@@ -881,6 +1095,30 @@ impl ParsedReplay {
             }
         }
         let acc = self.accuracy_percent() / 100.0;
+        if self.mode == 3 {
+            let hd_fl = self.mods.hidden || self.mods.flashlight || self.mods.fade_in;
+            let any_imperfect = self.count_katu > 0
+                || self.count_100 > 0
+                || self.count_50 > 0
+                || self.count_miss > 0;
+            if !any_imperfect && acc > 0.95 {
+                return if hd_fl { "XH" } else { "X" }.to_string();
+            }
+            if acc > 0.95 {
+                return if hd_fl { "SH" } else { "S" }.to_string();
+            }
+            if acc > 0.90 {
+                return "A".to_string();
+            }
+            if acc > 0.80 {
+                return "B".to_string();
+            }
+            if acc > 0.70 {
+                return "C".to_string();
+            }
+            return "D".to_string();
+        }
+
         let hd_fl = self.mods.hidden || self.mods.flashlight;
         let total = (self.count_300 + self.count_100 + self.count_50 + self.count_miss) as f64;
         if total == 0.0 {

@@ -28,6 +28,7 @@ struct SpriteOut {
     @location(4) @interpolate(flat) flags: u32,
     @location(5) extra: vec4<f32>,
     @location(6) screen_px: vec2<f32>,
+    @location(7) @interpolate(flat) rect_size: vec2<f32>,
 };
 
 @vertex
@@ -62,6 +63,7 @@ fn vs_sprite(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> SpriteOut
     out.flags = inst.flags;
     out.extra = inst.extra;
     out.screen_px = px;
+    out.rect_size = abs(inst.size);
     return out;
 }
 
@@ -113,6 +115,17 @@ fn fs_sprite(in: SpriteOut) -> @location(0) vec4<f32> {
         // Single-channel alpha font glyph stored in R or RGBA
         let tex = textureSample(u_atlas, u_sampler, in.uv, i32(in.atlas_layer));
         return vec4<f32>(in.color.rgb, in.color.a * tex.a);
+    } else if (mode == 5u) {
+        // SDF rounded rectangle / capsule: uv.x = corner radius (px), uv.y = border thickness (px, 0 = filled)
+        let half_sz = in.rect_size * 0.5;
+        let p = abs((in.local_uv - vec2<f32>(0.5, 0.5)) * in.rect_size);
+        let r = clamp(in.uv.x, 0.0, min(half_sz.x, half_sz.y));
+        let q_sdf = p - (half_sz - vec2<f32>(r, r));
+        let dist = length(max(q_sdf, vec2<f32>(0.0, 0.0))) + min(max(q_sdf.x, q_sdf.y), 0.0) - r;
+        let aa = 0.75;
+        let outer_a = 1.0 - smoothstep(-aa, aa, dist);
+        let inner_a = select(1.0, smoothstep(-in.uv.y - aa, -in.uv.y + aa, dist), in.uv.y > 0.0);
+        return vec4<f32>(in.color.rgb, in.color.a * outer_a * inner_a);
     }
 
     let tex = textureSample(u_atlas, u_sampler, in.uv, i32(in.atlas_layer));

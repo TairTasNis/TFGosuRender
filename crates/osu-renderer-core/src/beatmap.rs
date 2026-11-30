@@ -312,8 +312,163 @@ pub struct FollowPointItem {
     pub scale: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ManiaHitWindows {
+    pub perfect: f64,
+    pub great: f64,
+    pub good: f64,
+    pub ok: f64,
+    pub meh: f64,
+    pub miss: f64,
+}
+
+impl ManiaHitWindows {
+    pub fn from_od_and_mods(od: f64, mods: &ParsedMods, is_convert: bool) -> Self {
+        let diff_mult = if mods.hard_rock {
+            1.4
+        } else if mods.easy {
+            1.0 / 1.4
+        } else {
+            1.0
+        };
+        let total_mult = mods.clock_rate.max(0.05) / diff_mult;
+
+        if mods.classic && !mods.score_v2 {
+            if is_convert {
+                let r_od = od.round();
+                Self {
+                    perfect: (16.0 * total_mult).floor() + 0.5,
+                    great: ((if r_od > 4.0 { 34.0 } else { 47.0 }) * total_mult).floor() + 0.5,
+                    good: ((if r_od > 4.0 { 67.0 } else { 77.0 }) * total_mult).floor() + 0.5,
+                    ok: (97.0 * total_mult).floor() + 0.5,
+                    meh: (121.0 * total_mult).floor() + 0.5,
+                    miss: (158.0 * total_mult).floor() + 0.5,
+                }
+            } else {
+                let inv_od = (10.0 - od).clamp(0.0, 10.0);
+                Self {
+                    perfect: (16.0 * total_mult).floor() + 0.5,
+                    great: ((34.0 + 3.0 * inv_od) * total_mult).floor() + 0.5,
+                    good: ((67.0 + 3.0 * inv_od) * total_mult).floor() + 0.5,
+                    ok: ((97.0 + 3.0 * inv_od) * total_mult).floor() + 0.5,
+                    meh: (121.0 * total_mult).floor() + 0.5,
+                    miss: (158.0 * total_mult).floor() + 0.5,
+                }
+            }
+        } else {
+            Self {
+                perfect: (difficulty_range(od, 22.4, 19.4, 13.9) * total_mult).floor() + 0.5,
+                great: (difficulty_range(od, 64.0, 49.0, 34.0) * total_mult).floor() + 0.5,
+                good: (difficulty_range(od, 97.0, 82.0, 67.0) * total_mult).floor() + 0.5,
+                ok: (difficulty_range(od, 127.0, 112.0, 97.0) * total_mult).floor() + 0.5,
+                meh: (difficulty_range(od, 151.0, 136.0, 121.0) * total_mult).floor() + 0.5,
+                miss: (difficulty_range(od, 188.0, 173.0, 158.0) * total_mult).floor() + 0.5,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ManiaStageDef {
+    pub columns: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ManiaBarLine {
+    pub time: f64,
+    pub is_major: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ManiaScrollPoint {
+    pub time: f64,
+    pub multiplier: f64,
+    pub cumulative_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ManiaObjectKind {
+    Note,
+    Hold {
+        end_time: f64,
+        tail_samples: Vec<HitSampleInfo>,
+        sliding_samples: Vec<HitSampleInfo>,
+        play_sliding_samples: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ManiaHitObject {
+    pub index: usize,
+    pub column: usize,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub samples: Vec<HitSampleInfo>,
+    pub kind: ManiaObjectKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManiaBeatmapData {
+    pub stages: Vec<ManiaStageDef>,
+    pub total_columns: usize,
+    pub objects: Vec<ManiaHitObject>,
+    pub bar_lines: Vec<ManiaBarLine>,
+    pub scroll_points: Vec<ManiaScrollPoint>,
+    pub most_common_beat_length: f64,
+    pub hit_windows: ManiaHitWindows,
+}
+
+impl ManiaBeatmapData {
+    /// Returns integrated scroll milliseconds at `time` matching osu!lazer `SequentialScrollAlgorithm`.
+    pub fn unscaled_scroll_ms_at(&self, time: f64, constant_speed: bool) -> f64 {
+        if constant_speed || self.scroll_points.is_empty() {
+            return time;
+        }
+        let idx = self.scroll_points.partition_point(|p| p.time <= time);
+        let sp = if idx == 0 {
+            &self.scroll_points[0]
+        } else {
+            &self.scroll_points[idx - 1]
+        };
+        sp.cumulative_ms + (time - sp.time) * sp.multiplier
+    }
+
+    /// Computes relative scroll offset in pixels at `time` relative to `current_time`.
+    pub fn scroll_position_at(
+        &self,
+        time: f64,
+        current_time: f64,
+        time_range: f64,
+        scroll_length: f32,
+        constant_speed: bool,
+    ) -> f32 {
+        let tr = time_range.max(1.0);
+        let rel = (self.unscaled_scroll_ms_at(time, constant_speed)
+            - self.unscaled_scroll_ms_at(current_time, constant_speed))
+            / tr;
+        (rel * scroll_length as f64) as f32
+    }
+
+    pub fn scroll_length_between(
+        &self,
+        start_time: f64,
+        end_time: f64,
+        time_range: f64,
+        scroll_length: f32,
+        constant_speed: bool,
+    ) -> f32 {
+        let tr = time_range.max(1.0);
+        let rel = (self.unscaled_scroll_ms_at(end_time, constant_speed)
+            - self.unscaled_scroll_ms_at(start_time, constant_speed))
+            / tr;
+        (rel * scroll_length as f64) as f32
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessedBeatmap {
+    pub mode: u8,
+    pub is_mania_convert: bool,
     pub format_version: i32,
     pub title: String,
     pub title_unicode: String,
@@ -341,6 +496,7 @@ pub struct ProcessedBeatmap {
     pub difficulty: EffectiveDifficulty,
     pub objects: Vec<OsuHitObject>,
     pub follow_points: Vec<FollowPointItem>,
+    pub mania: Option<ManiaBeatmapData>,
     pub first_object_time: f64,
     pub last_object_end_time: f64,
     pub raw_rosu_pp_map: rosu_pp::Beatmap,
@@ -614,11 +770,156 @@ pub(crate) fn prefer_available_video(dir: &Path, declared: (String, f64)) -> (St
     declared
 }
 
+fn compute_most_common_beat_length(timing_points: &[TimingPoint], last_object_time: f64) -> f64 {
+    if timing_points.is_empty() {
+        return TimingPoint::DEFAULT_BEAT_LEN;
+    }
+    let mut buckets: Vec<(f64, f64)> = Vec::new();
+    for (i, tp) in timing_points.iter().enumerate() {
+        if tp.time > last_object_time && i > 0 {
+            break;
+        }
+        let next_t = if i + 1 < timing_points.len() {
+            timing_points[i + 1].time.min(last_object_time.max(tp.time))
+        } else {
+            last_object_time.max(tp.time)
+        };
+        let dur = (next_t - tp.time).max(0.0);
+        if let Some(entry) = buckets.iter_mut().find(|(bl, _)| (*bl - tp.beat_len).abs() < 1e-3) {
+            entry.1 += dur;
+        } else {
+            buckets.push((tp.beat_len, dur));
+        }
+    }
+    buckets
+        .into_iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(bl, _)| bl)
+        .unwrap_or(timing_points[0].beat_len)
+        .max(1.0)
+}
+
+fn build_mania_scroll_points(
+    timing_points: &[TimingPoint],
+    effect_points: &[EffectPoint],
+    last_object_time: f64,
+    most_common_beat_length: f64,
+    is_convert: bool,
+) -> Vec<ManiaScrollPoint> {
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Timing(f64, f64),
+        Effect(f64, f64),
+    }
+    impl Ev {
+        fn time(&self) -> f64 {
+            match *self {
+                Ev::Timing(t, _) | Ev::Effect(t, _) => t,
+            }
+        }
+    }
+
+    let mut events = Vec::with_capacity(timing_points.len() + effect_points.len());
+    for tp in timing_points {
+        events.push(Ev::Timing(tp.time, tp.beat_len));
+    }
+    if !is_convert {
+        for ep in effect_points {
+            events.push(Ev::Effect(ep.time, ep.scroll_speed));
+        }
+    }
+    events.sort_by(|a, b| a.time().partial_cmp(&b.time()).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut cur_beat_len = timing_points
+        .first()
+        .map(|tp| tp.beat_len)
+        .unwrap_or(TimingPoint::DEFAULT_BEAT_LEN)
+        .max(1.0);
+    let mut cur_scroll_speed = 1.0_f64;
+
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+    for ev in events {
+        let t = ev.time();
+        if t > last_object_time && !raw.is_empty() {
+            break;
+        }
+        match ev {
+            Ev::Timing(_, bl) => cur_beat_len = bl.max(1.0),
+            Ev::Effect(_, ss) => cur_scroll_speed = ss,
+        }
+        let mult = cur_scroll_speed * (most_common_beat_length / cur_beat_len);
+        if let Some(last) = raw.last_mut() {
+            if (last.0 - t).abs() < 1e-6 {
+                last.1 = mult;
+                continue;
+            }
+        }
+        raw.push((t, mult));
+    }
+
+    if raw.is_empty() {
+        raw.push((0.0, 1.0));
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut cum = 0.0_f64;
+    out.push(ManiaScrollPoint {
+        time: raw[0].0,
+        multiplier: raw[0].1,
+        cumulative_ms: 0.0,
+    });
+    for i in 0..raw.len() - 1 {
+        let (t0, m0) = raw[i];
+        let (t1, m1) = raw[i + 1];
+        cum += (t1 - t0) * m0;
+        out.push(ManiaScrollPoint {
+            time: t1,
+            multiplier: m1,
+            cumulative_ms: cum,
+        });
+    }
+    out
+}
+
+fn build_mania_bar_lines(timing_points: &[TimingPoint], last_object_end_time: f64) -> Vec<ManiaBarLine> {
+    const MAX_BAR_LINES: usize = 20_000;
+    let mut out = Vec::new();
+    for (i, tp) in timing_points.iter().enumerate() {
+        if tp.time > last_object_end_time + 1.0 {
+            break;
+        }
+        let end_time = if i + 1 < timing_points.len() {
+            timing_points[i + 1].time.min(last_object_end_time + 1.0)
+        } else {
+            last_object_end_time + 1.0
+        };
+        let bar_len = (tp.beat_len * tp.time_signature.numerator.get() as f64).max(10.0);
+        let mut t = tp.time + if tp.omit_first_bar_line { bar_len } else { 0.0 };
+        while t <= end_time - 1e-4 && out.len() < MAX_BAR_LINES {
+            // Match osu!lazer BarLineGenerator: round barline time to integer ms for legacy maps
+            out.push(ManiaBarLine {
+                time: t.round(),
+                is_major: true,
+            });
+            t += bar_len;
+        }
+    }
+    out
+}
+
 impl ProcessedBeatmap {
     pub fn from_osu_file(path: impl AsRef<Path>, mods: &ParsedMods) -> Result<Self> {
+        Self::from_osu_file_for_mode(path, mods, None)
+    }
+
+    pub fn from_osu_file_for_mode(
+        path: impl AsRef<Path>,
+        mods: &ParsedMods,
+        target_mode: Option<u8>,
+    ) -> Result<Self> {
         let path_ref = path.as_ref();
         let bytes = std::fs::read(path_ref)?;
-        let mut parsed = Self::from_osu_bytes(&bytes, mods)?;
+        let mut parsed = Self::from_osu_bytes_for_mode(&bytes, mods, target_mode)?;
         if let Some(dir) = path_ref.parent() {
             (parsed.video_file, parsed.video_offset_ms) =
                 prefer_available_video(dir, (parsed.video_file, parsed.video_offset_ms));
@@ -639,6 +940,14 @@ impl ProcessedBeatmap {
     }
 
     pub fn from_osu_bytes(bytes: &[u8], mods: &ParsedMods) -> Result<Self> {
+        Self::from_osu_bytes_for_mode(bytes, mods, None)
+    }
+
+    pub fn from_osu_bytes_for_mode(
+        bytes: &[u8],
+        mods: &ParsedMods,
+        target_mode: Option<u8>,
+    ) -> Result<Self> {
         let map = rosu_map::from_bytes::<rosu_map::Beatmap>(bytes)?;
         let raw_rosu_pp_map = rosu_pp::Beatmap::from_bytes(bytes)?;
         let (video_file, video_offset_ms) = parse_beatmap_video_event(bytes);
@@ -646,26 +955,42 @@ impl ProcessedBeatmap {
         storyboard.widescreen = map.widescreen_storyboard;
         storyboard.read_events(bytes, &map.background_file);
 
-        if map.mode != rosu_map::section::general::GameMode::Osu {
-            bail!("Only osu!standard beatmaps are supported");
+        let native_mode_u8 = match map.mode {
+            rosu_map::section::general::GameMode::Osu => 0,
+            rosu_map::section::general::GameMode::Taiko => 1,
+            rosu_map::section::general::GameMode::Catch => 2,
+            rosu_map::section::general::GameMode::Mania => 3,
+        };
+        let effective_mode = target_mode.unwrap_or(native_mode_u8);
+        if effective_mode != 0 && effective_mode != 3 {
+            bail!("Only osu!standard (mode 0) and osu!mania (mode 3) beatmaps are supported");
         }
+        if effective_mode == 0 && native_mode_u8 != 0 {
+            bail!("Cannot play non-osu!standard beatmap in osu!standard mode");
+        }
+        if effective_mode == 3 && native_mode_u8 != 3 && native_mode_u8 != 0 {
+            bail!("Only osu!mania or osu!standard beatmaps can be played in osu!mania mode");
+        }
+        let is_mania_convert = effective_mode == 3 && native_mode_u8 == 0;
 
         let mut ar = map.approach_rate;
         let mut cs = map.circle_size;
         let mut od = map.overall_difficulty;
         let mut hp = map.hp_drain_rate;
 
-        if mods.easy {
-            ar *= 0.5;
-            cs *= 0.5;
-            od *= 0.5;
-            hp *= 0.5;
-        }
-        if mods.hard_rock {
-            ar = (ar * 1.4).min(10.0);
-            cs = (cs * 1.3).min(10.0);
-            od = (od * 1.4).min(10.0);
-            hp = (hp * 1.4).min(10.0);
+        if effective_mode == 0 {
+            if mods.easy {
+                ar *= 0.5;
+                cs *= 0.5;
+                od *= 0.5;
+                hp *= 0.5;
+            }
+            if mods.hard_rock {
+                ar = (ar * 1.4).min(10.0);
+                cs = (cs * 1.3).min(10.0);
+                od = (od * 1.4).min(10.0);
+                hp = (hp * 1.4).min(10.0);
+            }
         }
         if let Some(v) = mods.da_ar {
             ar = v;
@@ -685,7 +1010,7 @@ impl ProcessedBeatmap {
         if mods.hidden {
             time_fade_in = time_preempt * 0.4;
         }
-        let scale = calculate_scale_from_cs(cs);
+        let scale = calculate_scale_from_cs(cs.clamp(0.0, 10.0));
         let radius = OBJECT_RADIUS * scale;
         let hit_windows = HitWindows::from_od(od as f64);
 
@@ -702,6 +1027,278 @@ impl ProcessedBeatmap {
             radius,
             hit_windows,
         };
+
+        if effective_mode == 3 {
+            let base_cols = if let Some(km) = mods.mania_key_mod {
+                km.clamp(1, 10) as usize
+            } else if is_mania_convert {
+                // Standard osu!->mania key count rule when no key mod is active
+                let rounded = cs.round().clamp(4.0, 7.0) as usize;
+                rounded
+            } else {
+                cs.round().clamp(1.0, 18.0) as usize
+            };
+            let stages = if base_cols > 10 {
+                let s1 = base_cols / 2;
+                let s2 = base_cols - s1;
+                vec![ManiaStageDef { columns: s1 }, ManiaStageDef { columns: s2 }]
+            } else if mods.dual_stages && base_cols <= 9 {
+                vec![
+                    ManiaStageDef { columns: base_cols },
+                    ManiaStageDef { columns: base_cols },
+                ]
+            } else {
+                vec![ManiaStageDef { columns: base_cols }]
+            };
+            let total_columns = stages.iter().map(|s| s.columns).sum::<usize>().max(1);
+
+            let map_col = |x: f32| -> usize {
+                let mut col = ((x / PLAYFIELD_WIDTH) * total_columns as f32)
+                    .floor()
+                    .clamp(0.0, (total_columns - 1) as f32) as usize;
+                if mods.mirror_horizontal {
+                    col = total_columns - 1 - col;
+                }
+                col
+            };
+
+            let mut curve_bufs = CurveBuffers::default();
+            let mut mania_objects = Vec::with_capacity(map.hit_objects.len());
+
+            for (idx, ho) in map.hit_objects.iter().enumerate() {
+                let sp = sample_point_at(&map.control_points.sample_points, ho.start_time);
+                let mut base_samples = ho.samples.clone();
+                if !is_mania_convert {
+                    base_samples.retain(|s| !s.is_layered);
+                }
+                for s in &mut base_samples {
+                    sp.apply(s);
+                }
+
+                match &ho.kind {
+                    HitObjectKind::Circle(c) => {
+                        let col = map_col(c.pos.x);
+                        mania_objects.push(ManiaHitObject {
+                            index: idx,
+                            column: col,
+                            start_time: ho.start_time,
+                            end_time: ho.start_time,
+                            samples: base_samples,
+                            kind: ManiaObjectKind::Note,
+                        });
+                    }
+                    HitObjectKind::Hold(h) => {
+                        let col = map_col(h.pos_x);
+                        let end_time = ho.start_time + h.duration;
+                        if mods.hold_off {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time: ho.start_time,
+                                samples: base_samples,
+                                kind: ManiaObjectKind::Note,
+                            });
+                        } else {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time,
+                                samples: base_samples,
+                                kind: ManiaObjectKind::Hold {
+                                    end_time,
+                                    tail_samples: Vec::new(),
+                                    sliding_samples: Vec::new(),
+                                    play_sliding_samples: false,
+                                },
+                            });
+                        }
+                    }
+                    HitObjectKind::Slider(sl) => {
+                        let col = map_col(sl.pos.x);
+                        let tp = timing_point_at(&map.control_points.timing_points, ho.start_time);
+                        let dp = difficulty_point_at(&map.control_points.difficulty_points, ho.start_time);
+                        let curve = Curve::new(
+                            map.mode,
+                            sl.path.control_points(),
+                            sl.path.expected_dist(),
+                            &mut curve_bufs,
+                        );
+                        let adj_beat_len =
+                            get_precision_adjusted_beat_length(dp.slider_velocity, tp.beat_len);
+                        let velocity = BASE_SCORING_DISTANCE * map.slider_multiplier / adj_beat_len;
+                        let span_duration = curve.dist() / velocity;
+                        let duration = (sl.span_count() as f64) * span_duration;
+                        let end_time = ho.start_time + duration;
+
+                        let get_node_samples = |node_idx: usize| -> Vec<HitSampleInfo> {
+                            if let Some(ns) = sl.node_samples.get(node_idx) {
+                                if !ns.is_empty() {
+                                    let mut out = ns.clone();
+                                    if !is_mania_convert {
+                                        out.retain(|s| !s.is_layered);
+                                    }
+                                    let node_t = ho.start_time + (node_idx as f64) * span_duration;
+                                    let node_sp =
+                                        sample_point_at(&map.control_points.sample_points, node_t);
+                                    for s in &mut out {
+                                        node_sp.apply(s);
+                                    }
+                                    return out;
+                                }
+                            }
+                            base_samples.clone()
+                        };
+
+                        let head_samples = get_node_samples(0);
+                        let tail_samples = get_node_samples((sl.repeat_count + 1) as usize);
+                        let sliding_samples = base_samples
+                            .iter()
+                            .take(1)
+                            .map(|s| {
+                                let mut ss = s.clone();
+                                ss.name = rosu_map::section::hit_objects::hit_samples::HitSampleInfoName::File(
+                                    "sliderslide".to_string(),
+                                );
+                                ss
+                            })
+                            .collect();
+
+                        if mods.hold_off {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time: ho.start_time,
+                                samples: head_samples,
+                                kind: ManiaObjectKind::Note,
+                            });
+                        } else {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time,
+                                samples: head_samples,
+                                kind: ManiaObjectKind::Hold {
+                                    end_time,
+                                    tail_samples,
+                                    sliding_samples,
+                                    play_sliding_samples: true,
+                                },
+                            });
+                        }
+                    }
+                    HitObjectKind::Spinner(spn) => {
+                        let col = map_col(PLAYFIELD_WIDTH / 2.0);
+                        let end_time = ho.start_time + spn.duration;
+                        if mods.hold_off || spn.duration <= 0.0 {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time: ho.start_time,
+                                samples: base_samples,
+                                kind: ManiaObjectKind::Note,
+                            });
+                        } else {
+                            mania_objects.push(ManiaHitObject {
+                                index: idx,
+                                column: col,
+                                start_time: ho.start_time,
+                                end_time,
+                                samples: Vec::new(),
+                                kind: ManiaObjectKind::Hold {
+                                    end_time,
+                                    tail_samples: base_samples,
+                                    sliding_samples: Vec::new(),
+                                    play_sliding_samples: false,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Sort by start_time then column, matching ManiaBeatmapConverter
+            mania_objects.sort_by(|a, b| {
+                a.start_time
+                    .partial_cmp(&b.start_time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.column.cmp(&b.column))
+            });
+            for (new_idx, obj) in mania_objects.iter_mut().enumerate() {
+                obj.index = new_idx;
+            }
+
+            let first_object_time = mania_objects.first().map(|o| o.start_time).unwrap_or(0.0);
+            let last_object_end_time = mania_objects
+                .iter()
+                .map(|o| o.end_time)
+                .fold(0.0_f64, f64::max);
+            let kiai_intervals =
+                build_kiai_intervals(&map.control_points.effect_points, last_object_end_time);
+            let most_common_beat_length =
+                compute_most_common_beat_length(&map.control_points.timing_points, last_object_end_time);
+            let scroll_points = build_mania_scroll_points(
+                &map.control_points.timing_points,
+                &map.control_points.effect_points,
+                last_object_end_time,
+                most_common_beat_length,
+                is_mania_convert,
+            );
+            let bar_lines =
+                build_mania_bar_lines(&map.control_points.timing_points, last_object_end_time);
+            let mania_hw = ManiaHitWindows::from_od_and_mods(od as f64, mods, is_mania_convert);
+
+            return Ok(Self {
+                mode: 3,
+                is_mania_convert,
+                format_version: map.format_version,
+                title: map.title,
+                title_unicode: map.title_unicode,
+                artist: map.artist,
+                artist_unicode: map.artist_unicode,
+                creator: map.creator,
+                version: map.version,
+                beatmap_id: map.beatmap_id,
+                beatmap_set_id: map.beatmap_set_id,
+                audio_file: map.audio_file,
+                audio_lead_in: map.audio_lead_in,
+                samples_match_playback_rate: map.samples_match_playback_rate,
+                background_file: map.background_file,
+                video_file,
+                video_offset_ms,
+                storyboard,
+                stack_leniency: map.stack_leniency,
+                countdown: map.countdown,
+                countdown_offset: map.countdown_offset,
+                breaks: map.breaks,
+                kiai_intervals,
+                timing_points: map.control_points.timing_points,
+                sample_points: map.control_points.sample_points,
+                custom_combo_colors: map.custom_combo_colors.into_iter().map(|c| c.0).collect(),
+                difficulty: EffectiveDifficulty {
+                    cs: total_columns as f32,
+                    ..eff_diff
+                },
+                objects: Vec::new(),
+                follow_points: Vec::new(),
+                mania: Some(ManiaBeatmapData {
+                    stages,
+                    total_columns,
+                    objects: mania_objects,
+                    bar_lines,
+                    scroll_points,
+                    most_common_beat_length,
+                    hit_windows: mania_hw,
+                }),
+                first_object_time,
+                last_object_end_time,
+                raw_rosu_pp_map,
+            });
+        }
 
         let reflect_pos = |mut p: Vec2| -> Vec2 {
             if mods.hard_rock || mods.mirror_vertical {
@@ -1045,6 +1642,8 @@ impl ProcessedBeatmap {
         let kiai_intervals = build_kiai_intervals(&map.control_points.effect_points, last_object_end_time);
 
         Ok(Self {
+            mode: 0,
+            is_mania_convert: false,
             format_version: map.format_version,
             title: map.title,
             title_unicode: map.title_unicode,
@@ -1072,6 +1671,7 @@ impl ProcessedBeatmap {
             difficulty: eff_diff,
             objects,
             follow_points,
+            mania: None,
             first_object_time,
             last_object_end_time,
             raw_rosu_pp_map,
@@ -1087,7 +1687,13 @@ impl ProcessedBeatmap {
     }
 
     pub fn gameplay_start_time(&self) -> f64 {
-        if let Some(first) = self.objects.first() {
+        if self.mode == 3 {
+            if self.mania.as_ref().is_some_and(|m| !m.objects.is_empty()) {
+                self.first_object_time - 2000.0
+            } else {
+                0.0
+            }
+        } else if let Some(first) = self.objects.first() {
             first.start_time - first.time_preempt.max(2000.0)
         } else {
             0.0

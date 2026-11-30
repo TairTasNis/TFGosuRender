@@ -1,21 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { Download, FileUp, FolderOpen, KeyRound, Search, User } from 'lucide-react';
-import type { OnlineReplayScore, OnlineUserProfile } from '../types';
+import type { GameMode, OnlineReplayScore, OnlineUserProfile } from '../types';
 
 interface ReplaySourcePanelProps {
+  activeMode: GameMode;
   defaultUsername: string;
   hasOauthToken: boolean;
   isDraggingOsr: boolean;
   busyLabel: string | null;
   activeOsrPath: string | null;
   onLoadOsrPath: (path: string, beatmapsetId?: number) => Promise<void>;
-  onLookupUser: (username: string) => Promise<OnlineUserProfile>;
+  onLookupUser: (username: string, mode: GameMode) => Promise<OnlineUserProfile>;
   onSelectOnlineScore: (score: OnlineReplayScore) => Promise<void>;
   onOpenOAuth: () => void;
 }
 
 export function ReplaySourcePanel({
+  activeMode,
   defaultUsername,
   hasOauthToken,
   isDraggingOsr,
@@ -31,10 +33,11 @@ export function ReplaySourcePanel({
   const [profile, setProfile] = useState<OnlineUserProfile | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [searching, setSearching] = useState(false);
+  const lastFetchedModeRef = useRef<GameMode>(activeMode);
 
   const pickOsrFile = async () => {
     const selected = await open({
-      title: 'Выберите .osr файл реплея osu!standard',
+      title: 'Выберите .osr файл реплея (osu!standard / osu!mania)',
       multiple: false,
       filters: [{ name: 'osu! Replay', extensions: ['osr'] }],
     });
@@ -43,17 +46,25 @@ export function ReplaySourcePanel({
     }
   };
 
-  const handleSearchUser = async () => {
+  const handleSearchUser = async (modeOverride?: GameMode) => {
+    const targetMode = modeOverride ?? activeMode;
     if (!username.trim() || searching) return;
     setSearching(true);
     try {
-      const res = await onLookupUser(username.trim());
+      const res = await onLookupUser(username.trim(), targetMode);
+      lastFetchedModeRef.current = targetMode;
       setProfile(res);
       setCategoryFilter('all');
     } finally {
       setSearching(false);
     }
   };
+
+  useEffect(() => {
+    if (profile && lastFetchedModeRef.current !== activeMode && username.trim() && !searching) {
+      handleSearchUser(activeMode);
+    }
+  }, [activeMode]);
 
   const filteredScores =
     profile?.scores.filter(
@@ -146,7 +157,7 @@ export function ReplaySourcePanel({
             <button
               className="btn btn-primary"
               disabled={searching || !!busyLabel}
-              onClick={handleSearchUser}
+              onClick={() => handleSearchUser()}
               style={{ flexShrink: 0 }}
             >
               <Search size={14} />
@@ -159,7 +170,12 @@ export function ReplaySourcePanel({
               <div className="profile-card">
                 <img className="profile-avatar" src={profile.avatar_url} alt={profile.username} />
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontWeight: 700, fontSize: 13 }}>{profile.username}</div>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>
+                    {profile.username}{' '}
+                    <span className="tag mod" style={{ marginLeft: 4 }}>
+                      {activeMode === 'mania' ? 'osu!mania' : 'osu!standard'}
+                    </span>
+                  </div>
                   <div className="hint">
                     Доступно реплеев: {profile.scores.length} (ID #{profile.user_id})
                   </div>

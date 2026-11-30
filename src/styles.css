@@ -108,6 +108,55 @@ body,
   gap: 10px;
 }
 
+/* Official osu.ppy.sh Style Mode Switcher */
+.osu-mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 16px;
+  border-radius: 10px;
+  background: #1c1719;
+  border: 1px solid #2e2529;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.osu-mode-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: #ff66ab;
+  cursor: pointer;
+  border-radius: 999px;
+  transition: color 0.14s ease, transform 0.14s ease, filter 0.14s ease, opacity 0.14s ease;
+}
+
+.osu-mode-btn:hover:not(:disabled) {
+  color: #ff99c8;
+  transform: translateY(-1px);
+  filter: drop-shadow(0 0 6px rgba(255, 102, 171, 0.45));
+}
+
+.osu-mode-btn.active {
+  color: #ffffff;
+  filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.35));
+}
+
+.osu-mode-btn.active:hover:not(:disabled) {
+  color: #ffffff;
+}
+
+.osu-mode-btn:disabled {
+  color: #ff66ab;
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;

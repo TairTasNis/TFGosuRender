@@ -34,7 +34,11 @@ pub struct OnlineReplayScore {
     pub mods: Vec<String>,
     pub has_replay: bool,
     pub ended_at: String,
+    #[serde(default)]
+    pub count_geki: u32,
     pub count_300: u32,
+    #[serde(default)]
+    pub count_katu: u32,
     pub count_100: u32,
     pub count_50: u32,
     pub count_miss: u32,
@@ -266,15 +270,29 @@ pub fn lookup_user_replays(
     username_or_id: &str,
     local_scan_dirs: &[PathBuf],
 ) -> Result<OnlineUserProfile> {
+    lookup_user_replays_for_mode(username_or_id, "osu", local_scan_dirs)
+}
+
+pub fn lookup_user_replays_for_mode(
+    username_or_id: &str,
+    mode: &str,
+    local_scan_dirs: &[PathBuf],
+) -> Result<OnlineUserProfile> {
     let query = username_or_id.trim();
     if query.is_empty() {
         bail!("Username cannot be empty");
     }
+    let ruleset = match mode.trim().to_ascii_lowercase().as_str() {
+        "mania" | "3" => "mania",
+        "taiko" | "1" => "taiko",
+        "fruits" | "catch" | "2" => "fruits",
+        _ => "osu",
+    };
 
     let client = web_client()?;
     let encoded = urlencoding::encode(query);
     let resp = client
-        .get(format!("https://osu.ppy.sh/users/{encoded}"))
+        .get(format!("https://osu.ppy.sh/users/{encoded}/{ruleset}"))
         .send()
         .context("Failed to connect to osu.ppy.sh")?;
 
@@ -283,12 +301,11 @@ pub fn lookup_user_replays(
     }
 
     let final_url = resp.url().to_string();
-    let user_id: u64 = final_url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.split('?').next())
-        .and_then(|s| s.parse::<u64>().ok())
+    let trimmed = final_url.trim_end_matches('/');
+    let user_id: u64 = trimmed
+        .split('/')
+        .filter_map(|seg| seg.split('?').next()?.parse::<u64>().ok())
+        .next_back()
         .ok_or_else(|| anyhow!("Could not resolve user ID from {final_url}"))?;
 
     let html = resp.text().unwrap_or_default();
@@ -298,10 +315,10 @@ pub fn lookup_user_replays(
     let local_osrs = scan_local_osr_by_online_id(local_scan_dirs);
 
     let endpoints = [
-        ("best", format!("https://osu.ppy.sh/users/{user_id}/scores/best?mode=osu&limit=100")),
-        ("recent", format!("https://osu.ppy.sh/users/{user_id}/scores/recent?mode=osu&include_fails=0&limit=100")),
-        ("pinned", format!("https://osu.ppy.sh/users/{user_id}/scores/pinned?mode=osu&limit=100")),
-        ("firsts", format!("https://osu.ppy.sh/users/{user_id}/scores/firsts?mode=osu&limit=100")),
+        ("best", format!("https://osu.ppy.sh/users/{user_id}/scores/best?mode={ruleset}&limit=100")),
+        ("recent", format!("https://osu.ppy.sh/users/{user_id}/scores/recent?mode={ruleset}&include_fails=0&limit=100")),
+        ("pinned", format!("https://osu.ppy.sh/users/{user_id}/scores/pinned?mode={ruleset}&limit=100")),
+        ("firsts", format!("https://osu.ppy.sh/users/{user_id}/scores/firsts?mode={ruleset}&limit=100")),
     ];
 
     let mut seen_ids = HashSet::new();
@@ -370,7 +387,17 @@ pub fn lookup_user_replays(
                 mods: item.mods.iter().map(|m| m.acronym()).collect(),
                 has_replay: item.has_replay,
                 ended_at: item.ended_at,
+                count_geki: *item
+                    .statistics
+                    .get("perfect")
+                    .or_else(|| item.statistics.get("count_geki"))
+                    .unwrap_or(&0),
                 count_300: *item.statistics.get("great").or_else(|| item.statistics.get("count_300")).unwrap_or(&0),
+                count_katu: *item
+                    .statistics
+                    .get("good")
+                    .or_else(|| item.statistics.get("count_katu"))
+                    .unwrap_or(&0),
                 count_100: *item.statistics.get("ok").or_else(|| item.statistics.get("count_100")).unwrap_or(&0),
                 count_50: *item.statistics.get("meh").or_else(|| item.statistics.get("count_50")).unwrap_or(&0),
                 count_miss: *item.statistics.get("miss").or_else(|| item.statistics.get("count_miss")).unwrap_or(&0),
@@ -603,6 +630,7 @@ pub fn download_online_replay_with_token(
     let urls = [
         format!("https://osu.ppy.sh/api/v2/scores/{score_id}/download"),
         format!("https://osu.ppy.sh/api/v2/scores/osu/{score_id}/download"),
+        format!("https://osu.ppy.sh/api/v2/scores/mania/{score_id}/download"),
     ];
 
     let mut last_status = None;

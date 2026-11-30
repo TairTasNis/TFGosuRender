@@ -24,6 +24,9 @@ import { ReplaySourcePanel } from './components/ReplaySourcePanel';
 import { SkinPanel } from './components/SkinPanel';
 import type {
   AppInitPayload,
+  GameMode,
+  ManiaJudgementVisibility,
+  ManiaScrollDirection,
   OAuthStatusEvent,
   OnlineReplayScore,
   OnlineUserProfile,
@@ -54,12 +57,135 @@ const DEFAULT_CONFIG: RenderConfig = {
   hit_lighting: true,
   ignore_beatmap_combo_colours: false,
   ignore_beatmap_hitsounds: false,
+  mania_scroll_speed: 24.0,
+  mania_auto_scroll_speed: true,
+  mania_scroll_direction: 'skin_default',
+  mania_constant_speed: false,
+  mania_show_barlines: true,
+  mania_judgement_visibility: 'skin_default',
+  mania_timing_based_note_colouring: false,
+  mania_stage_offset_x: 0.0,
   music_volume: 0.65,
   hitsound_volume: 0.85,
   end_screen_seconds: 5.0,
   encoder: 'Auto',
   video_cq: 16,
 };
+
+function sanitizeStoredConfig(raw: Partial<RenderConfig>): RenderConfig {
+  const merged: RenderConfig = { ...DEFAULT_CONFIG, ...raw };
+  const validDirs: ManiaScrollDirection[] = ['skin_default', 'down', 'up'];
+  if (!validDirs.includes(merged.mania_scroll_direction)) {
+    merged.mania_scroll_direction = 'skin_default';
+  }
+  const validVis: ManiaJudgementVisibility[] = [
+    'skin_default',
+    'show_all',
+    'hide_max_only',
+    'hide_max_and_300',
+  ];
+  if (!validVis.includes(merged.mania_judgement_visibility)) {
+    merged.mania_judgement_visibility = 'skin_default';
+  }
+  if (
+    typeof merged.mania_scroll_speed !== 'number' ||
+    Number.isNaN(merged.mania_scroll_speed)
+  ) {
+    merged.mania_scroll_speed = 24.0;
+  }
+  merged.mania_scroll_speed = Math.max(1.0, Math.min(40.0, merged.mania_scroll_speed));
+  if (
+    typeof merged.mania_stage_offset_x !== 'number' ||
+    Number.isNaN(merged.mania_stage_offset_x)
+  ) {
+    merged.mania_stage_offset_x = 0.0;
+  }
+  return merged;
+}
+
+function OsuModeSwitcher({
+  activeMode,
+  onChange,
+}: {
+  activeMode: GameMode;
+  onChange: (mode: GameMode) => void;
+}) {
+  return (
+    <div className="osu-mode-switcher" role="tablist" aria-label="Режим игры osu!">
+      {/* osu!standard */}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeMode === 'osu'}
+        className={`osu-mode-btn ${activeMode === 'osu' ? 'active' : ''}`}
+        title="osu!standard"
+        onClick={() => onChange('osu')}
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2" stroke="currentColor" strokeWidth="2.25" />
+          <circle cx="12" cy="12" r="4.8" fill="currentColor" />
+        </svg>
+      </button>
+
+      {/* osu!taiko (disabled placeholder matching osu.ppy.sh layout) */}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={false}
+        disabled
+        className="osu-mode-btn"
+        title="osu!taiko (скоро)"
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2" stroke="currentColor" strokeWidth="2.25" />
+          <circle cx="12" cy="12" r="5.1" stroke="currentColor" strokeWidth="1.95" />
+          <line
+            x1="12"
+            y1="6.9"
+            x2="12"
+            y2="17.1"
+            stroke="currentColor"
+            strokeWidth="1.95"
+          />
+        </svg>
+      </button>
+
+      {/* osu!catch (disabled placeholder matching osu.ppy.sh layout) */}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={false}
+        disabled
+        className="osu-mode-btn"
+        title="osu!catch (скоро)"
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2" stroke="currentColor" strokeWidth="2.25" />
+          <circle cx="10.4" cy="9.1" r="1.65" fill="currentColor" />
+          <circle cx="14.3" cy="12" r="1.65" fill="currentColor" />
+          <circle cx="10.4" cy="14.9" r="1.65" fill="currentColor" />
+        </svg>
+      </button>
+
+      {/* osu!mania */}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeMode === 'mania'}
+        className={`osu-mode-btn ${activeMode === 'mania' ? 'active' : ''}`}
+        title="osu!mania"
+        onClick={() => onChange('mania')}
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.2" stroke="currentColor" strokeWidth="2.25" />
+          <rect x="8.15" y="9.1" width="1.95" height="5.8" rx="0.975" fill="currentColor" />
+          <rect x="11.025" y="6.4" width="1.95" height="11.2" rx="0.975" fill="currentColor" />
+          <rect x="13.9" y="9.1" width="1.95" height="5.8" rx="0.975" fill="currentColor" />
+        </svg>
+      </button>
+    </div>
+  );
+}
 
 function fmtMs(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -74,12 +200,19 @@ export default function App() {
   const [skins, setSkins] = useState<SkinListEntry[]>([]);
   const [skinSummary, setSkinSummary] = useState<SkinSummary | null>(null);
 
+  const [activeMode, setActiveMode] = useState<GameMode>(() => {
+    try {
+      return localStorage.getItem('tfgosu_active_mode') === 'mania' ? 'mania' : 'osu';
+    } catch {
+      return 'osu';
+    }
+  });
   const [session, setSession] = useState<PreparedSessionPayload | null>(null);
   const [renderCfg, setRenderCfg] = useState<RenderConfig>(() => {
     try {
       const saved = localStorage.getItem('tfgosu_render_cfg');
       if (saved) {
-        return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+        return sanitizeStoredConfig(JSON.parse(saved));
       }
     } catch {
       // ignore invalid storage
@@ -87,6 +220,17 @@ export default function App() {
     return DEFAULT_CONFIG;
   });
   const [fpsInput, setFpsInput] = useState<string>(String(renderCfg.fps));
+  const [scrollSpeedInput, setScrollSpeedInput] = useState<string>(
+    renderCfg.mania_scroll_speed.toFixed(1),
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tfgosu_active_mode', activeMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeMode]);
 
   useEffect(() => {
     try {
@@ -201,6 +345,7 @@ export default function App() {
 
   const applyPreparedSession = (res: PreparedSessionPayload) => {
     setSession(res);
+    setActiveMode(res.replay.mode === 3 ? 'mania' : 'osu');
     setOutputPath(res.suggested_output_path);
     setPendingAuthScore(null);
     const midT =
@@ -228,11 +373,14 @@ export default function App() {
     }
   };
 
-  const handleLookupUser = async (username: string): Promise<OnlineUserProfile> => {
+  const handleLookupUser = async (
+    username: string,
+    mode: GameMode,
+  ): Promise<OnlineUserProfile> => {
     setErrorMsg(null);
     setPendingAuthScore(null);
     try {
-      return await invoke<OnlineUserProfile>('lookup_user_replays_cmd', { username });
+      return await invoke<OnlineUserProfile>('lookup_user_replays_cmd', { username, mode });
     } catch (e) {
       setErrorMsg(String(e));
       throw e;
@@ -397,12 +545,18 @@ export default function App() {
     <div className="app-shell">
       {/* Top Bar */}
       <header className="topbar">
-        <div className="brand">
-          <div className="brand-logo">TF</div>
-          <div>
-            <div className="brand-title">TFGosu Renderer</div>
-            <div className="brand-sub">Аппаратный GPU + NVENC рендерер osu!standard реплеев</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
+          <div className="brand">
+            <div className="brand-logo">TF</div>
+            <div>
+              <div className="brand-title">TFGosu Renderer</div>
+              <div className="brand-sub">
+                Аппаратный GPU + NVENC рендерер {activeMode === 'mania' ? 'osu!mania' : 'osu!standard'} реплеев
+              </div>
+            </div>
           </div>
+
+          <OsuModeSwitcher activeMode={activeMode} onChange={setActiveMode} />
         </div>
 
         <div className="topbar-right">
@@ -430,6 +584,7 @@ export default function App() {
       <div className="workspace">
         <aside className="sidebar">
           <ReplaySourcePanel
+            activeMode={activeMode}
             defaultUsername={config?.last_username ?? 'ttfotg'}
             hasOauthToken={config?.has_oauth_token ?? false}
             isDraggingOsr={isDragging}
@@ -442,6 +597,7 @@ export default function App() {
           />
 
           <SkinPanel
+            activeMode={activeMode}
             skins={skins}
             selectedSkinPath={config?.selected_skin_path ?? initData?.default_skin_path ?? ''}
             skinSummary={skinSummary}
@@ -502,22 +658,21 @@ export default function App() {
             <div
               className="panel"
               style={{
-                flex: 1,
                 justifyContent: 'center',
                 alignItems: 'center',
                 textAlign: 'center',
-                padding: 40,
+                padding: '32px 28px',
               }}
             >
-              <MonitorPlay size={44} color="#f472b6" />
-              <div style={{ fontSize: 18, fontWeight: 700, marginTop: 8 }}>
-                Загрузите реплей <code>.osr</code> или найдите игрока слева
+              <MonitorPlay size={42} color="#f472b6" />
+              <div style={{ fontSize: 18, fontWeight: 700, marginTop: 6 }}>
+                Загрузите реплей <code>.osr</code> ({activeMode === 'mania' ? 'osu!mania' : 'osu!standard'}) или найдите игрока слева
               </div>
-              <p className="hint" style={{ maxWidth: 480, margin: 0 }}>
-                Приложение автоматически найдёт и скачает нужную карту с osu! зеркал по MD5,
-                подтянет ассеты скина (включая <code>MainHUDComponents.json</code> и кастомные
-                суждения), рассчитает живой PP по формуле osu!lazer и отрендерит FullHD 60fps MP4 с
-                5-секундным End Screen.
+              <p className="hint" style={{ maxWidth: 520, margin: 0 }}>
+                Приложение автоматически скачает карту с osu! зеркал по MD5, подтянет скин (при
+                отсутствии ассетов — оригинальный дефолтный скин <code>osu!lazer</code>), учтёт
+                правила отображения суждений 300/MAX и отрендерит 1-в-1 видео с живым PP и End
+                Screen.
               </p>
             </div>
           ) : (
@@ -547,16 +702,38 @@ export default function App() {
                         alignItems: 'center',
                       }}
                     >
+                      <span className="tag mod">
+                        {session.replay.mode === 3
+                          ? `osu!mania ${session.beatmap.key_count ?? Math.round(session.beatmap.cs)}K`
+                          : 'osu!standard'}
+                      </span>
                       <span className="tag">Игрок: {session.replay.player_name}</span>
-                      <span className="tag">
-                        AR {(session.beatmap.effective_ar ?? session.beatmap.ar).toFixed(1)} • CS{' '}
-                        {session.beatmap.cs.toFixed(1)} • OD{' '}
-                        {(session.beatmap.effective_od ?? session.beatmap.od).toFixed(1)}
-                      </span>
-                      <span className="tag">
-                        300:{session.stats.count_300} / 100:{session.stats.count_100} / 50:
-                        {session.stats.count_50} / ✕:{session.stats.count_miss}
-                      </span>
+                      {session.replay.mode === 3 ? (
+                        <>
+                          <span className="tag">
+                            {session.beatmap.key_count ?? Math.round(session.beatmap.cs)}K • OD{' '}
+                            {(session.beatmap.effective_od ?? session.beatmap.od).toFixed(1)} • HP{' '}
+                            {session.beatmap.hp.toFixed(1)}
+                          </span>
+                          <span className="tag">
+                            MAX:{session.stats.count_geki} / 300:{session.stats.count_300} / 200:
+                            {session.stats.count_katu} / 100:{session.stats.count_100} / 50:
+                            {session.stats.count_50} / ✕:{session.stats.count_miss}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="tag">
+                            AR {(session.beatmap.effective_ar ?? session.beatmap.ar).toFixed(1)} • CS{' '}
+                            {session.beatmap.cs.toFixed(1)} • OD{' '}
+                            {(session.beatmap.effective_od ?? session.beatmap.od).toFixed(1)}
+                          </span>
+                          <span className="tag">
+                            300:{session.stats.count_300} / 100:{session.stats.count_100} / 50:
+                            {session.stats.count_50} / ✕:{session.stats.count_miss}
+                          </span>
+                        </>
+                      )}
                       {(session.beatmap.has_video || session.beatmap.has_storyboard) && (
                         <span className="tag pp">
                           {renderCfg.show_beatmap_video ? 'Анимация фона: вкл' : 'Анимация фона: выкл'}
@@ -631,7 +808,7 @@ export default function App() {
                       onClick={() => setPreviewMode('end')}
                     >
                       <Trophy size={13} />
-                      End Screen (5с)
+                      End Screen ({renderCfg.end_screen_seconds.toFixed(0)}с)
                     </button>
                     <button
                       className="btn btn-sm"
@@ -673,74 +850,275 @@ export default function App() {
                   </div>
                 )}
               </section>
+            </>
+          )}
 
-              {/* Render Settings */}
-              <section className="panel">
-                <div className="panel-header">
-                  <div className="panel-title">
-                    <Sliders size={15} />
-                    Настройки рендера и скина
+          {/* Render Settings (mode-aware for osu!standard & osu!mania) */}
+          <section className="panel">
+            <div className="panel-header">
+              <div className="panel-title">
+                <Sliders size={15} />
+                Настройки рендера и скина ({activeMode === 'mania' ? 'osu!mania' : 'osu!standard'})
+              </div>
+              {session &&
+                ((session.replay.mode === 3 && activeMode !== 'mania') ||
+                  (session.replay.mode === 0 && activeMode !== 'osu')) && (
+                  <span className="hint">
+                    Текущий реплей: {session.replay.mode === 3 ? 'osu!mania' : 'osu!standard'}
+                  </span>
+                )}
+            </div>
+
+            {activeMode === 'mania' && (
+              <div className="settings-grid">
+                <div className="slider-item">
+                  <div className="slider-head">
+                    <span>Скорость нот (Scroll Speed)</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      {[18, 24, 28, 32].map((sp) => (
+                        <button
+                          key={sp}
+                          type="button"
+                          className={`btn btn-sm ${Math.abs(renderCfg.mania_scroll_speed - sp) < 0.05 ? 'btn-primary' : ''}`}
+                          style={{ padding: '1px 6px', fontSize: 10 }}
+                          onClick={() => {
+                            setScrollSpeedInput(sp.toFixed(1));
+                            setRenderCfg({ ...renderCfg, mania_scroll_speed: sp });
+                          }}
+                        >
+                          {sp}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="range"
+                      style={{ flex: 1 }}
+                      min={1}
+                      max={40}
+                      step={0.1}
+                      value={renderCfg.mania_scroll_speed}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setScrollSpeedInput(v.toFixed(1));
+                        setRenderCfg({ ...renderCfg, mania_scroll_speed: v });
+                      }}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={40}
+                      step={0.1}
+                      value={scrollSpeedInput}
+                      style={{ width: 68, padding: '5px 7px' }}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setScrollSpeedInput(raw);
+                        const num = parseFloat(raw);
+                        if (!Number.isNaN(num) && num >= 1 && num <= 40) {
+                          setRenderCfg({ ...renderCfg, mania_scroll_speed: num });
+                        }
+                      }}
+                      onBlur={() => {
+                        const num = parseFloat(scrollSpeedInput);
+                        const clamped = Number.isNaN(num)
+                          ? 24.0
+                          : Math.max(1.0, Math.min(40.0, num));
+                        setScrollSpeedInput(clamped.toFixed(1));
+                        setRenderCfg({ ...renderCfg, mania_scroll_speed: clamped });
+                      }}
+                    />
+                  </div>
+                  <span className="hint" style={{ fontSize: 11 }}>
+                    Окно видимости: <b>{Math.round(11485 / renderCfg.mania_scroll_speed)} мс</b> (шкала osu!lazer 1–40)
+                  </span>
                 </div>
 
-                <div className="settings-grid">
+                <div className="slider-item">
+                  <span className="hint">Направление скролла (Downscroll / Upscroll)</span>
+                  <select
+                    value={renderCfg.mania_scroll_direction}
+                    onChange={(e) =>
+                      setRenderCfg({
+                        ...renderCfg,
+                        mania_scroll_direction: e.target.value as ManiaScrollDirection,
+                      })
+                    }
+                  >
+                    <option value="skin_default">По правилам скина (skin.ini)</option>
+                    <option value="down">Downscroll (сверху вниз ↓)</option>
+                    <option value="up">Upscroll (снизу вверх ↑)</option>
+                  </select>
+                </div>
+
+                <div className="slider-item">
+                  <span className="hint">Суждения 300 / MAX (правила скина)</span>
+                  <select
+                    value={renderCfg.mania_judgement_visibility}
+                    onChange={(e) =>
+                      setRenderCfg({
+                        ...renderCfg,
+                        mania_judgement_visibility: e.target.value as ManiaJudgementVisibility,
+                      })
+                    }
+                  >
+                    <option value="skin_default">По правилам скина (1-в-1 как в игре)</option>
+                    <option value="show_all">Показывать все (MAX, 300, 200...)</option>
+                    <option value="hide_max_only">Скрывать только MAX (300g)</option>
+                    <option value="hide_max_and_300">Скрывать MAX и 300 (только ≤200)</option>
+                  </select>
+                </div>
+
+                <div className="slider-item">
+                  <div className="slider-head">
+                    <span>Смещение поля по X</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <b>
+                        {renderCfg.mania_stage_offset_x > 0 ? '+' : ''}
+                        {Math.round(renderCfg.mania_stage_offset_x)} px
+                      </b>
+                      {Math.abs(renderCfg.mania_stage_offset_x) > 0.5 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: '1px 6px', fontSize: 10 }}
+                          onClick={() =>
+                            setRenderCfg({ ...renderCfg, mania_stage_offset_x: 0 })
+                          }
+                        >
+                          0
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={-400}
+                    max={400}
+                    step={5}
+                    value={renderCfg.mania_stage_offset_x}
+                    onChange={(e) =>
+                      setRenderCfg({
+                        ...renderCfg,
+                        mania_stage_offset_x: Number(e.target.value),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="settings-grid">
+              {activeMode === 'mania' && (
+                <>
                   <label className="toggle-item">
-                    <span>Показывать счётчик PP (Live + End Screen)</span>
+                    <span>Брать скорость из модов реплея (если задана)</span>
                     <input
                       type="checkbox"
-                      checked={renderCfg.show_pp_counter}
+                      checked={renderCfg.mania_auto_scroll_speed}
                       onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_pp_counter: e.target.checked })
+                        setRenderCfg({
+                          ...renderCfg,
+                          mania_auto_scroll_speed: e.target.checked,
+                        })
                       }
                     />
                   </label>
                   <label className="toggle-item">
-                    <span>Hit Error Meter</span>
+                    <span>Constant Speed (отключить SV ускорения)</span>
                     <input
                       type="checkbox"
-                      checked={renderCfg.show_hit_error_meter}
+                      checked={renderCfg.mania_constant_speed}
                       onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_hit_error_meter: e.target.checked })
+                        setRenderCfg({
+                          ...renderCfg,
+                          mania_constant_speed: e.target.checked,
+                        })
                       }
                     />
                   </label>
                   <label className="toggle-item">
-                    <span>Key Counter (клавиши)</span>
+                    <span>Тактовые линии (Barlines)</span>
                     <input
                       type="checkbox"
-                      checked={renderCfg.show_key_counter}
+                      checked={renderCfg.mania_show_barlines}
                       onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_key_counter: e.target.checked })
+                        setRenderCfg({
+                          ...renderCfg,
+                          mania_show_barlines: e.target.checked,
+                        })
                       }
                     />
                   </label>
                   <label className="toggle-item">
-                    <span>Combo Bursts</span>
+                    <span>Раскраска нот по ритму (1/1, 1/2, 1/3, 1/4...)</span>
                     <input
                       type="checkbox"
-                      checked={renderCfg.show_combo_burst}
+                      checked={renderCfg.mania_timing_based_note_colouring}
                       onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_combo_burst: e.target.checked })
+                        setRenderCfg({
+                          ...renderCfg,
+                          mania_timing_based_note_colouring: e.target.checked,
+                        })
                       }
                     />
                   </label>
+                </>
+              )}
+
+              <label className="toggle-item">
+                <span>Показывать счётчик PP (Live + End Screen)</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.show_pp_counter}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, show_pp_counter: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Hit Error Meter</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.show_hit_error_meter}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, show_hit_error_meter: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Key Counter (клавиши)</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.show_key_counter}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, show_key_counter: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Combo Bursts</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.show_combo_burst}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, show_combo_burst: e.target.checked })
+                  }
+                />
+              </label>
+              {activeMode === 'osu' && (
+                <>
                   <label className="toggle-item">
                     <span>Крестик при слайдербрейках</span>
                     <input
                       type="checkbox"
                       checked={renderCfg.show_slider_break_cross}
                       onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_slider_break_cross: e.target.checked })
-                      }
-                    />
-                  </label>
-                  <label className="toggle-item">
-                    <span>Видео и анимация фона карты</span>
-                    <input
-                      type="checkbox"
-                      checked={renderCfg.show_beatmap_video}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, show_beatmap_video: e.target.checked })
+                        setRenderCfg({
+                          ...renderCfg,
+                          show_slider_break_cross: e.target.checked,
+                        })
                       }
                     />
                   </label>
@@ -751,16 +1129,6 @@ export default function App() {
                       checked={renderCfg.snaking_sliders}
                       onChange={(e) =>
                         setRenderCfg({ ...renderCfg, snaking_sliders: e.target.checked })
-                      }
-                    />
-                  </label>
-                  <label className="toggle-item">
-                    <span>Hit Lighting (свечение)</span>
-                    <input
-                      type="checkbox"
-                      checked={renderCfg.hit_lighting}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, hit_lighting: e.target.checked })
                       }
                     />
                   </label>
@@ -777,314 +1145,357 @@ export default function App() {
                       }
                     />
                   </label>
-                  <label className="toggle-item">
-                    <span>Игнорировать хитсаунды карты</span>
-                    <input
-                      type="checkbox"
-                      checked={renderCfg.ignore_beatmap_hitsounds}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, ignore_beatmap_hitsounds: e.target.checked })
-                      }
-                    />
-                  </label>
+                </>
+              )}
+              <label className="toggle-item">
+                <span>Видео и анимация фона карты</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.show_beatmap_video}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, show_beatmap_video: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Hit Lighting (свечение)</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.hit_lighting}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, hit_lighting: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Игнорировать хитсаунды карты</span>
+                <input
+                  type="checkbox"
+                  checked={renderCfg.ignore_beatmap_hitsounds}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, ignore_beatmap_hitsounds: e.target.checked })
+                  }
+                />
+              </label>
+            </div>
+
+            <div className="settings-grid">
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>Затемнение фона (Background Dim)</span>
+                  <b>{Math.round(renderCfg.background_dim * 100)}%</b>
                 </div>
-
-                <div className="settings-grid">
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>Затемнение фона</span>
-                      <b>{Math.round(renderCfg.background_dim * 100)}%</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={renderCfg.background_dim}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, background_dim: Number(e.target.value) })
-                      }
-                    />
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={renderCfg.background_dim}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, background_dim: Number(e.target.value) })
+                  }
+                />
+              </div>
+              {activeMode === 'osu' && (
+                <div className="slider-item">
+                  <div className="slider-head">
+                    <span>Размер курсора</span>
+                    <b>{renderCfg.cursor_size.toFixed(2)}x</b>
                   </div>
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>Размер курсора</span>
-                      <b>{renderCfg.cursor_size.toFixed(2)}x</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={2.0}
-                      step={0.05}
-                      value={renderCfg.cursor_size}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, cursor_size: Number(e.target.value) })
-                      }
-                    />
-                  </div>
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>Громкость музыки</span>
-                      <b>{Math.round(renderCfg.music_volume * 100)}%</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={renderCfg.music_volume}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, music_volume: Number(e.target.value) })
-                      }
-                    />
-                  </div>
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>Громкость хитсаундов</span>
-                      <b>{Math.round(renderCfg.hitsound_volume * 100)}%</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={renderCfg.hitsound_volume}
-                      onChange={(e) =>
-                        setRenderCfg({ ...renderCfg, hitsound_volume: Number(e.target.value) })
-                      }
-                    />
-                  </div>
-                </div>
-              </section>
-
-              {/* Video Encoding & Export */}
-              <section className="render-box">
-                <div className="settings-grid">
-                  <div className="slider-item">
-                    <span className="hint">Разрешение видео</span>
-                    <select
-                      value={`${renderCfg.width}x${renderCfg.height}`}
-                      disabled={rendering}
-                      onChange={(e) => {
-                        const [w, h] = e.target.value.split('x').map(Number);
-                        setRenderCfg({
-                          ...renderCfg,
-                          width: w,
-                          height: h,
-                        });
-                      }}
-                    >
-                      <option value="256x144">144p (256×144)</option>
-                      <option value="640x360">360p (640×360)</option>
-                      <option value="1280x720">720p HD (1280×720)</option>
-                      <option value="1920x1080">1080p FullHD (1920×1080)</option>
-                      <option value="2048x1152">2K (2048×1152)</option>
-                      <option value="2560x1440">1440p / 2K QHD (2560×1440)</option>
-                    </select>
-                  </div>
-
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>FPS (своё значение)</span>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        {[30, 60, 120, 240].map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            className={`btn btn-sm ${renderCfg.fps === preset ? 'btn-primary' : ''}`}
-                            disabled={rendering}
-                            style={{ padding: '1px 6px', fontSize: 10 }}
-                            onClick={() => {
-                              setFpsInput(String(preset));
-                              setRenderCfg({ ...renderCfg, fps: preset });
-                            }}
-                          >
-                            {preset}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <input
-                      type="number"
-                      min={1}
-                      max={480}
-                      step={1}
-                      disabled={rendering}
-                      value={fpsInput}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setFpsInput(val);
-                        const parsed = parseInt(val, 10);
-                        if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 480) {
-                          setRenderCfg({ ...renderCfg, fps: parsed });
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseInt(fpsInput, 10);
-                        const clamped = Number.isNaN(parsed)
-                          ? 60
-                          : Math.max(1, Math.min(480, parsed));
-                        setFpsInput(String(clamped));
-                        setRenderCfg({ ...renderCfg, fps: clamped });
-                      }}
-                    />
-                  </div>
-
-                  <div className="slider-item">
-                    <span className="hint">H.264 Энкодер</span>
-                    <select
-                      value={renderCfg.encoder}
-                      disabled={rendering}
-                      onChange={(e) =>
-                        setRenderCfg({
-                          ...renderCfg,
-                          encoder: e.target.value as RenderConfig['encoder'],
-                        })
-                      }
-                    >
-                      <option value="Auto">
-                        Авто ({initData?.encoder_caps.recommended ?? 'Nvenc'})
-                      </option>
-                      <option value="Nvenc">NVIDIA NVENC (h264_nvenc)</option>
-                      <option value="Qsv">Intel QuickSync (h264_qsv)</option>
-                      <option value="Amf">AMD AMF (h264_amf)</option>
-                      <option value="Libx264">CPU x264 (libx264)</option>
-                    </select>
-                  </div>
-
-                  <div className="slider-item">
-                    <span className="hint">Сглаживание (Anti-Aliasing)</span>
-                    <select
-                      value={String(renderCfg.ssaa_scale)}
-                      disabled={rendering}
-                      onChange={(e) =>
-                        setRenderCfg({
-                          ...renderCfg,
-                          ssaa_scale: Number(e.target.value),
-                        })
-                      }
-                    >
-                      <option value="2">4x MSAA + 2x SSAA (Ультра-гладко)</option>
-                      <option value="1">4x MSAA + Mipmaps (Быстро)</option>
-                    </select>
-                  </div>
-
-                  <div className="slider-item">
-                    <div className="slider-head">
-                      <span>End Screen (сек)</span>
-                      <b>{renderCfg.end_screen_seconds.toFixed(1)} с</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={10}
-                      step={0.5}
-                      disabled={rendering}
-                      value={renderCfg.end_screen_seconds}
-                      onChange={(e) =>
-                        setRenderCfg({
-                          ...renderCfg,
-                          end_screen_seconds: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className="input-row" style={{ alignItems: 'center' }}>
                   <input
-                    type="text"
-                    value={outputPath}
-                    disabled={rendering}
-                    onChange={(e) => setOutputPath(e.target.value)}
-                    placeholder="Путь сохранения .mp4"
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={renderCfg.cursor_size}
+                    onChange={(e) =>
+                      setRenderCfg({ ...renderCfg, cursor_size: Number(e.target.value) })
+                    }
                   />
-                  <button
-                    className="btn"
-                    disabled={rendering}
-                    onClick={handlePickOutputPath}
-                    style={{ flexShrink: 0 }}
-                  >
-                    <FolderOpen size={14} />
-                    Обзор...
-                  </button>
-                  {!rendering ? (
-                    <button
-                      className="btn btn-primary"
-                      disabled={!!busyLabel}
-                      onClick={handleStartRender}
-                      style={{ flexShrink: 0, padding: '9px 18px' }}
-                    >
-                      <Play size={15} />
-                      Рендерить MP4
-                    </button>
-                  ) : (
-                    <button
-                      className="btn btn-danger"
-                      onClick={handleCancelRender}
-                      style={{ flexShrink: 0, padding: '9px 18px' }}
-                    >
-                      <Square size={14} />
-                      Отменить
-                    </button>
-                  )}
                 </div>
+              )}
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>Громкость музыки</span>
+                  <b>{Math.round(renderCfg.music_volume * 100)}%</b>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={renderCfg.music_volume}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, music_volume: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>Громкость хитсаундов</span>
+                  <b>{Math.round(renderCfg.hitsound_volume * 100)}%</b>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={renderCfg.hitsound_volume}
+                  onChange={(e) =>
+                    setRenderCfg({ ...renderCfg, hitsound_volume: Number(e.target.value) })
+                  }
+                />
+              </div>
+            </div>
+          </section>
 
-                {progress && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div className="progress-track">
-                      <div
-                        className="progress-fill"
-                        style={{ width: `${Math.min(100, progress.percent)}%` }}
-                      />
-                    </div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 12,
-                        color: '#cbd5e1',
-                      }}
-                    >
-                      <span>
-                        {progress.phase} ({progress.current_frame} / {progress.total_frames})
-                      </span>
-                      <span>
-                        <b>{progress.percent.toFixed(1)}%</b> • {progress.fps.toFixed(1)} fps • ETA{' '}
-                        {progress.eta_secs.toFixed(0)}с
-                      </span>
-                    </div>
-                  </div>
-                )}
+          {/* Video Encoding & Export */}
+          <section className="render-box">
+            <div className="settings-grid">
+              <div className="slider-item">
+                <span className="hint">Разрешение видео</span>
+                <select
+                  value={`${renderCfg.width}x${renderCfg.height}`}
+                  disabled={rendering}
+                  onChange={(e) => {
+                    const [w, h] = e.target.value.split('x').map(Number);
+                    setRenderCfg({
+                      ...renderCfg,
+                      width: w,
+                      height: h,
+                    });
+                  }}
+                >
+                  <option value="256x144">144p (256×144)</option>
+                  <option value="640x360">360p (640×360)</option>
+                  <option value="1280x720">720p HD (1280×720)</option>
+                  <option value="1920x1080">1080p FullHD (1920×1080)</option>
+                  <option value="2048x1152">2K (2048×1152)</option>
+                  <option value="2560x1440">1440p / 2K QHD (2560×1440)</option>
+                </select>
+              </div>
 
-                {finished?.ok && finished.output_path && (
-                  <div className="success-banner">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <CheckCircle2 size={16} />
-                      <span>
-                        Видео готово за {finished.elapsed_secs.toFixed(1)}с:{' '}
-                        <code>{finished.output_path}</code>
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>FPS (своё значение)</span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    {[30, 60, 120, 240].map((preset) => (
                       <button
-                        className="btn btn-sm btn-primary"
-                        onClick={() => openPath(finished.output_path!, false)}
+                        key={preset}
+                        type="button"
+                        className={`btn btn-sm ${renderCfg.fps === preset ? 'btn-primary' : ''}`}
+                        disabled={rendering}
+                        style={{ padding: '1px 6px', fontSize: 10 }}
+                        onClick={() => {
+                          setFpsInput(String(preset));
+                          setRenderCfg({ ...renderCfg, fps: preset });
+                        }}
                       >
-                        Открыть видео
+                        {preset}
                       </button>
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => openPath(finished.output_path!, true)}
-                      >
-                        Показать в папке
-                      </button>
-                    </div>
+                    ))}
                   </div>
-                )}
-              </section>
-            </>
-          )}
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={480}
+                  step={1}
+                  disabled={rendering}
+                  value={fpsInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFpsInput(val);
+                    const parsed = parseInt(val, 10);
+                    if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 480) {
+                      setRenderCfg({ ...renderCfg, fps: parsed });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = parseInt(fpsInput, 10);
+                    const clamped = Number.isNaN(parsed)
+                      ? 60
+                      : Math.max(1, Math.min(480, parsed));
+                    setFpsInput(String(clamped));
+                    setRenderCfg({ ...renderCfg, fps: clamped });
+                  }}
+                />
+              </div>
+
+              <div className="slider-item">
+                <span className="hint">H.264 Энкодер</span>
+                <select
+                  value={renderCfg.encoder}
+                  disabled={rendering}
+                  onChange={(e) =>
+                    setRenderCfg({
+                      ...renderCfg,
+                      encoder: e.target.value as RenderConfig['encoder'],
+                    })
+                  }
+                >
+                  <option value="Auto">
+                    Авто ({initData?.encoder_caps.recommended ?? 'Nvenc'})
+                  </option>
+                  <option value="Nvenc">NVIDIA NVENC (h264_nvenc)</option>
+                  <option value="Qsv">Intel QuickSync (h264_qsv)</option>
+                  <option value="Amf">AMD AMF (h264_amf)</option>
+                  <option value="Libx264">CPU x264 (libx264)</option>
+                </select>
+              </div>
+
+              <div className="slider-item">
+                <span className="hint">Сглаживание (Anti-Aliasing)</span>
+                <select
+                  value={String(renderCfg.ssaa_scale)}
+                  disabled={rendering}
+                  onChange={(e) =>
+                    setRenderCfg({
+                      ...renderCfg,
+                      ssaa_scale: Number(e.target.value),
+                    })
+                  }
+                >
+                  <option value="2">4x MSAA + 2x SSAA (Ультра-гладко)</option>
+                  <option value="1">4x MSAA + Mipmaps (Быстро)</option>
+                </select>
+              </div>
+
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>Качество видео (CQ / CRF)</span>
+                  <b>CQ {renderCfg.video_cq}</b>
+                </div>
+                <input
+                  type="range"
+                  min={10}
+                  max={30}
+                  step={1}
+                  disabled={rendering}
+                  value={renderCfg.video_cq}
+                  onChange={(e) =>
+                    setRenderCfg({
+                      ...renderCfg,
+                      video_cq: Number(e.target.value),
+                    })
+                  }
+                />
+              </div>
+
+              <div className="slider-item">
+                <div className="slider-head">
+                  <span>End Screen (сек)</span>
+                  <b>{renderCfg.end_screen_seconds.toFixed(1)} с</b>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  disabled={rendering}
+                  value={renderCfg.end_screen_seconds}
+                  onChange={(e) =>
+                    setRenderCfg({
+                      ...renderCfg,
+                      end_screen_seconds: Number(e.target.value),
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="input-row" style={{ alignItems: 'center' }}>
+              <input
+                type="text"
+                value={outputPath}
+                disabled={rendering}
+                onChange={(e) => setOutputPath(e.target.value)}
+                placeholder="Путь сохранения .mp4 (подставится автоматически при выборе реплея)"
+              />
+              <button
+                className="btn"
+                disabled={rendering}
+                onClick={handlePickOutputPath}
+                style={{ flexShrink: 0 }}
+              >
+                <FolderOpen size={14} />
+                Обзор...
+              </button>
+              {!rendering ? (
+                <button
+                  className="btn btn-primary"
+                  disabled={!session || !!busyLabel}
+                  onClick={handleStartRender}
+                  style={{ flexShrink: 0, padding: '9px 18px' }}
+                >
+                  <Play size={15} />
+                  Рендерить MP4
+                </button>
+              ) : (
+                <button
+                  className="btn btn-danger"
+                  onClick={handleCancelRender}
+                  style={{ flexShrink: 0, padding: '9px 18px' }}
+                >
+                  <Square size={14} />
+                  Отменить
+                </button>
+              )}
+            </div>
+
+            {progress && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.min(100, progress.percent)}%` }}
+                  />
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: 12,
+                    color: '#cbd5e1',
+                  }}
+                >
+                  <span>
+                    {progress.phase} ({progress.current_frame} / {progress.total_frames})
+                  </span>
+                  <span>
+                    <b>{progress.percent.toFixed(1)}%</b> • {progress.fps.toFixed(1)} fps • ETA{' '}
+                    {progress.eta_secs.toFixed(0)}с
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {finished?.ok && finished.output_path && (
+              <div className="success-banner">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <CheckCircle2 size={16} />
+                  <span>
+                    Видео готово за {finished.elapsed_secs.toFixed(1)}с:{' '}
+                    <code>{finished.output_path}</code>
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={() => openPath(finished.output_path!, false)}
+                  >
+                    Открыть видео
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => openPath(finished.output_path!, true)}
+                  >
+                    Показать в папке
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
         </main>
       </div>
 

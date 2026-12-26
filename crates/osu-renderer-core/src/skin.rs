@@ -281,35 +281,118 @@ pub fn parse_skin_ini(text: &str) -> SkinIniConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Vec2Json {
-    #[serde(default)]
+    #[serde(default, alias = "X")]
     pub x: f32,
-    #[serde(default)]
+    #[serde(default, alias = "Y")]
     pub y: f32,
+}
+
+fn deserialize_vec2_or_default<'de, D>(deserializer: D) -> std::result::Result<Vec2Json, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec2Json>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_scale_or_default<'de, D>(deserializer: D) -> std::result::Result<Vec2Json, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec2Json>::deserialize(deserializer)?.unwrap_or_else(default_scale))
+}
+
+fn deserialize_f32_or_zero<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(0.0))
+}
+
+fn deserialize_bool_or_false<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+fn deserialize_map_or_empty<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<HashMap<String, serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_children_or_empty<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<SerialisedDrawableInfo>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<SerialisedDrawableInfo>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn parse_anchor_name(s: &str) -> Option<u32> {
+    let mut mask = 0u32;
+    for part in s.split([',', '|', ' ']).filter(|p| !p.is_empty()) {
+        mask |= match part.trim().to_ascii_lowercase().as_str() {
+            "topleft" => 9,
+            "centreleft" | "centerleft" => 10,
+            "bottomleft" => 12,
+            "topcentre" | "topcenter" => 17,
+            "centre" | "center" => 18,
+            "bottomcentre" | "bottomcenter" => 20,
+            "topright" => 33,
+            "centreright" | "centerright" => 34,
+            "bottomright" => 36,
+            "y0" | "top" => 1,
+            "y1" | "centrevertical" => 2,
+            "y2" | "bottom" => 4,
+            "x0" | "left" => 8,
+            "x1" | "centrehorizontal" => 16,
+            "x2" | "right" => 32,
+            other => other.parse::<u32>().ok()?,
+        };
+    }
+    (mask != 0).then_some(mask)
+}
+
+fn deserialize_anchor<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as u32).unwrap_or(9),
+        Some(serde_json::Value::String(s)) => parse_anchor_name(&s).unwrap_or(9),
+        _ => 9,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerialisedDrawableInfo {
     #[serde(rename = "Type")]
     pub type_name: String,
-    #[serde(rename = "Position", default)]
+    #[serde(rename = "Position", default, deserialize_with = "deserialize_vec2_or_default")]
     pub position: Vec2Json,
-    #[serde(rename = "Rotation", default)]
+    #[serde(rename = "Rotation", default, deserialize_with = "deserialize_f32_or_zero")]
     pub rotation: f32,
-    #[serde(rename = "Scale", default = "default_scale")]
+    #[serde(rename = "Scale", default = "default_scale", deserialize_with = "deserialize_scale_or_default")]
     pub scale: Vec2Json,
     #[serde(rename = "Width", default)]
     pub width: Option<f32>,
     #[serde(rename = "Height", default)]
     pub height: Option<f32>,
-    #[serde(rename = "Anchor", default = "default_anchor")]
+    #[serde(rename = "Anchor", default = "default_anchor", deserialize_with = "deserialize_anchor")]
     pub anchor: u32,
-    #[serde(rename = "Origin", default = "default_anchor")]
+    #[serde(rename = "Origin", default = "default_anchor", deserialize_with = "deserialize_anchor")]
     pub origin: u32,
-    #[serde(rename = "UsesFixedAnchor", default)]
+    #[serde(rename = "UsesFixedAnchor", default, deserialize_with = "deserialize_bool_or_false")]
     pub uses_fixed_anchor: bool,
-    #[serde(rename = "Settings", default)]
+    #[serde(rename = "Settings", default, deserialize_with = "deserialize_map_or_empty")]
     pub settings: HashMap<String, serde_json::Value>,
-    #[serde(rename = "Children", default)]
+    #[serde(rename = "Children", default, deserialize_with = "deserialize_children_or_empty")]
     pub children: Vec<SerialisedDrawableInfo>,
 }
 
@@ -469,29 +552,13 @@ impl SkinPackage {
                 f.read_to_end(&mut buf)?;
                 files.insert(key, buf);
             }
-            // Strip a single wrapping folder if the .osk nests skin.ini inside one top-level dir.
-            if !files.contains_key("skin.ini") {
-                let mut root_dirs: Vec<String> = files
-                    .keys()
-                    .filter_map(|k| k.strip_suffix("/skin.ini").filter(|d| !d.contains('/')))
-                    .map(|d| format!("{d}/"))
-                    .collect();
-                root_dirs.sort();
-                root_dirs.dedup();
-                if root_dirs.len() == 1 {
-                    let prefix = &root_dirs[0];
-                    if files.keys().all(|k| k.starts_with(prefix)) {
-                        files = files
-                            .into_iter()
-                            .filter_map(|(k, v)| {
-                                k.strip_prefix(prefix).map(|rest| (rest.to_string(), v))
-                            })
-                            .collect();
-                    }
-                }
-            }
+            // Strip a single wrapping folder if the .osk nests skin files inside one top-level dir.
+            unwrap_single_root_folder(&mut files);
         } else {
             bail!("Skin path does not exist: {}", path.display());
+        }
+        if path.is_dir() {
+            unwrap_single_root_folder(&mut files);
         }
 
         let mut image_lookup: HashMap<String, (u8, String)> = HashMap::new();
@@ -535,7 +602,7 @@ impl SkinPackage {
 
         let skin_info: Option<SkinInfoJson> = files
             .get("skininfo.json")
-            .and_then(|b| serde_json::from_slice(b).ok());
+            .and_then(|b| serde_json::from_slice(strip_utf8_bom(b)).ok());
 
         let has_playfield_json = files.contains_key("playfield.json");
         let is_argon = skin_info
@@ -547,14 +614,7 @@ impl SkinPackage {
 
         let (main_hud_components, has_custom_hud_json) =
             if let Some(hud_bytes) = files.get("mainhudcomponents.json") {
-                if let Ok(layout) = serde_json::from_slice::<LazerLayoutFile>(hud_bytes) {
-                    let mut list = Vec::new();
-                    if let Some(global) = layout.drawable_info.get("global") {
-                        list.extend(global.iter().cloned());
-                    }
-                    if let Some(osu) = layout.drawable_info.get("osu") {
-                        list.extend(osu.iter().cloned());
-                    }
+                if let Some(list) = parse_main_hud_components(hud_bytes, is_argon) {
                     (list, true)
                 } else if is_argon {
                     (default_argon_hud_components(), false)
@@ -813,38 +873,111 @@ fn collect_dir_files(
     Ok(())
 }
 
-/// Matches osu!lazer `OsuLegacySkinTransformer` + `LegacySkin` default HUD when `MainHUDComponents.json` is absent
-pub fn default_legacy_hud_components() -> Vec<SerialisedDrawableInfo> {
-    let make = |type_name: &str, x: f32, y: f32, scale: f32, anchor: u32, origin: u32| SerialisedDrawableInfo {
-        type_name: type_name.to_string(),
-        position: Vec2Json { x, y },
-        rotation: 0.0,
-        scale: Vec2Json { x: scale, y: scale },
-        width: None,
-        height: None,
-        anchor,
-        origin,
-        uses_fixed_anchor: true,
-        settings: HashMap::new(),
-        children: Vec::new(),
-    };
-    vec![
-        make("osu.Game.Skinning.LegacyScoreCounter", 0.0, 0.0, 0.96, 33, 33),
-        make("osu.Game.Skinning.LegacyAccuracyCounter", 0.0, 33.6, 0.576, 33, 33),
-        make("osu.Game.Skinning.LegacySongProgress", -86.5, 48.9, 1.0, 33, 34),
-        SerialisedDrawableInfo {
-            rotation: -90.0,
-            ..make("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, 1.0, 20, 10)
-        },
-        make("osu.Game.Skinning.LegacyHealthDisplay", 0.0, 0.0, 1.0, 9, 9),
-        make("osu.Game.Skinning.LegacyDefaultComboCounter", 0.0, 0.0, 1.28, 12, 12),
-        make("osu.Game.Skinning.LegacyKeyCounterDisplay", 0.0, -64.0, 1.0, 34, 33),
-    ]
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
-/// Matches osu!lazer `ArgonSkin.GetDrawableComponent(MainHUDComponents)` when `MainHUDComponents.json` is absent
-pub fn default_argon_hud_components() -> Vec<SerialisedDrawableInfo> {
-    let make = |type_name: &str, x: f32, y: f32, sx: f32, sy: f32, width: Option<f32>, height: Option<f32>, anchor: u32, origin: u32| SerialisedDrawableInfo {
+fn unwrap_single_root_folder(files: &mut HashMap<String, Vec<u8>>) {
+    const MARKERS: [&str; 3] = ["skin.ini", "skininfo.json", "mainhudcomponents.json"];
+    if MARKERS.iter().any(|m| files.contains_key(*m)) {
+        return;
+    }
+    let mut root_dirs: Vec<String> = files
+        .keys()
+        .filter_map(|k| {
+            let (dir, rest) = k.split_once('/')?;
+            if MARKERS.contains(&rest) {
+                Some(format!("{dir}/"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    root_dirs.sort();
+    root_dirs.dedup();
+    if root_dirs.len() == 1 {
+        let prefix = &root_dirs[0];
+        if files.keys().all(|k| k.starts_with(prefix)) {
+            *files = std::mem::take(files)
+                .into_iter()
+                .filter_map(|(k, v)| k.strip_prefix(prefix).map(|rest| (rest.to_string(), v)))
+                .collect();
+        }
+    }
+}
+
+/// Normalizes legacy osu!lazer HUD type names according to `ppy/osu` `Skin.parseLayoutInfo`.
+fn normalize_drawable_types(items: &mut [SerialisedDrawableInfo]) {
+    for item in items {
+        let mut t = item.type_name.clone();
+        t = t.replace("osu.Game.Screens.Play.SongProgress", "osu.Game.Screens.Play.HUD.DefaultSongProgress");
+        t = t.replace("osu.Game.Screens.Play.HUD.LegacyComboCounter", "osu.Game.Skinning.LegacyDefaultComboCounter");
+        t = t.replace("osu.Game.Skinning.LegacyComboCounter", "osu.Game.Skinning.LegacyDefaultComboCounter");
+        t = t.replace("osu.Game.Screens.Play.HUD.PerformancePointsCounter", "osu.Game.Skinning.Triangles.TrianglesPerformancePointsCounter");
+        t = t.replace("osu.Game.Screens.Play.HUD.UnstableRateCounter", "osu.Game.Skinning.Triangles.TrianglesUnstableRateCounter");
+        item.type_name = t;
+        normalize_drawable_types(&mut item.children);
+    }
+}
+
+/// Parses osu!lazer `MainHUDComponents.json` (both v1 `SkinLayoutInfo` object and v0 naked array),
+/// tolerating UTF-8 BOM, case-insensitive ruleset keys, and partial sections (`global`-only or `osu`-only).
+pub fn parse_main_hud_components(hud_bytes: &[u8], is_argon: bool) -> Option<Vec<SerialisedDrawableInfo>> {
+    let clean = strip_utf8_bom(hud_bytes);
+    let trimmed = std::str::from_utf8(clean).ok()?.trim_start();
+    if trimmed.starts_with('[') {
+        // Legacy Version 0 format: top-level array of SerialisedDrawableInfo
+        let mut list: Vec<SerialisedDrawableInfo> = serde_json::from_str(trimmed).ok()?;
+        normalize_drawable_types(&mut list);
+        return Some(list);
+    }
+
+    let layout: LazerLayoutFile = serde_json::from_str(trimmed).ok()?;
+    let find_section = |target: &str| -> Option<&Vec<SerialisedDrawableInfo>> {
+        layout
+            .drawable_info
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v)
+    };
+
+    let global_opt = find_section("global");
+    let osu_opt = find_section("osu");
+
+    let mut list = Vec::new();
+    // Matches HUDOverlay.cs + SkinnableContainer.cs: global and per-ruleset containers resolve independently.
+    if let Some(global) = global_opt {
+        list.extend(global.iter().cloned());
+    } else if is_argon {
+        list.extend(default_argon_global_hud_components());
+    } else {
+        list.extend(default_legacy_global_hud_components());
+    }
+
+    if let Some(osu) = osu_opt {
+        list.extend(osu.iter().cloned());
+    } else if is_argon {
+        list.extend(default_argon_osu_hud_components());
+    } else {
+        list.extend(default_legacy_osu_hud_components());
+    }
+
+    normalize_drawable_types(&mut list);
+    Some(list)
+}
+
+fn make_hud_comp(
+    type_name: &str,
+    x: f32,
+    y: f32,
+    sx: f32,
+    sy: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    anchor: u32,
+    origin: u32,
+) -> SerialisedDrawableInfo {
+    SerialisedDrawableInfo {
         type_name: type_name.to_string(),
         position: Vec2Json { x, y },
         rotation: 0.0,
@@ -856,31 +989,72 @@ pub fn default_argon_hud_components() -> Vec<SerialisedDrawableInfo> {
         uses_fixed_anchor: true,
         settings: HashMap::new(),
         children: Vec::new(),
-    };
+    }
+}
 
-    let mut progress = make("osu.Game.Screens.Play.HUD.ArgonSongProgress", 0.0, -10.0, 0.9, 1.0, Some(0.9), None, 20, 20);
+fn default_legacy_global_hud_components() -> Vec<SerialisedDrawableInfo> {
+    vec![
+        make_hud_comp("osu.Game.Skinning.LegacyScoreCounter", 0.0, 0.0, 0.96, 0.96, None, None, 33, 33),
+        make_hud_comp("osu.Game.Skinning.LegacyAccuracyCounter", 0.0, 33.6, 0.576, 0.576, None, None, 33, 33),
+        make_hud_comp("osu.Game.Skinning.LegacySongProgress", -86.5, 48.9, 1.0, 1.0, None, None, 33, 34),
+        SerialisedDrawableInfo {
+            rotation: -90.0,
+            ..make_hud_comp("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, 1.0, 1.0, None, None, 20, 10)
+        },
+        make_hud_comp("osu.Game.Skinning.LegacyHealthDisplay", 0.0, 0.0, 1.0, 1.0, None, None, 9, 9),
+    ]
+}
+
+fn default_legacy_osu_hud_components() -> Vec<SerialisedDrawableInfo> {
+    vec![
+        make_hud_comp("osu.Game.Skinning.LegacyDefaultComboCounter", 0.0, 0.0, 1.28, 1.28, None, None, 12, 12),
+        make_hud_comp("osu.Game.Skinning.LegacyKeyCounterDisplay", 0.0, -64.0, 1.0, 1.0, None, None, 34, 33),
+    ]
+}
+
+/// Matches osu!lazer `OsuLegacySkinTransformer` + `LegacySkin` default HUD when `MainHUDComponents.json` is absent
+pub fn default_legacy_hud_components() -> Vec<SerialisedDrawableInfo> {
+    let mut list = default_legacy_global_hud_components();
+    list.extend(default_legacy_osu_hud_components());
+    list
+}
+
+fn default_argon_global_hud_components() -> Vec<SerialisedDrawableInfo> {
+    let mut progress = make_hud_comp("osu.Game.Screens.Play.HUD.ArgonSongProgress", 0.0, -10.0, 0.9, 1.0, Some(0.9), None, 20, 20);
     progress.settings.insert("use_relative_size".to_string(), serde_json::json!(true));
     progress.settings.insert("show_time".to_string(), serde_json::json!(true));
     progress.settings.insert("show_graph".to_string(), serde_json::json!(true));
 
-    let mut hp = make("osu.Game.Screens.Play.HUD.ArgonHealthDisplay", 50.0, 20.0, 1.0, 1.0, Some(300.0), None, 9, 9);
+    let mut hp = make_hud_comp("osu.Game.Screens.Play.HUD.ArgonHealthDisplay", 50.0, 20.0, 1.0, 1.0, Some(300.0), None, 9, 9);
     hp.settings.insert("use_relative_size".to_string(), serde_json::json!(false));
     hp.settings.insert("bar_height".to_string(), serde_json::json!(30.0));
 
-    let mut score = make("osu.Game.Screens.Play.HUD.ArgonScoreCounter", 250.0, 48.0, 1.0, 1.0, None, None, 9, 33);
+    let mut score = make_hud_comp("osu.Game.Screens.Play.HUD.ArgonScoreCounter", 250.0, 48.0, 1.0, 1.0, None, None, 9, 33);
     score.settings.insert("show_label".to_string(), serde_json::json!(false));
 
     vec![
-        make("osu.Game.Skinning.Components.ArgonWedgePiece", -4.0, 15.0, 1.0, 1.0, Some(336.0), Some(72.0), 9, 9),
+        make_hud_comp("osu.Game.Skinning.Components.ArgonWedgePiece", -4.0, 15.0, 1.0, 1.0, Some(336.0), Some(72.0), 9, 9),
         hp,
-        make("osu.Game.Skinning.BoxElement", 0.0, 30.0, 1.0, 1.0, Some(45.0), Some(3.0), 9, 10),
+        make_hud_comp("osu.Game.Skinning.BoxElement", 0.0, 30.0, 1.0, 1.0, Some(45.0), Some(3.0), 9, 10),
         score,
-        make("osu.Game.Screens.Play.HUD.ArgonAccuracyCounter", -20.0, 20.0, 1.0, 1.0, None, None, 33, 33),
-        make("osu.Game.Screens.Play.HUD.ArgonPerformancePointsCounter", -20.0, 58.0, 0.8, 0.8, None, None, 33, 33),
+        make_hud_comp("osu.Game.Screens.Play.HUD.ArgonAccuracyCounter", -20.0, 20.0, 1.0, 1.0, None, None, 33, 33),
+        make_hud_comp("osu.Game.Screens.Play.HUD.ArgonPerformancePointsCounter", -20.0, 58.0, 0.8, 0.8, None, None, 33, 33),
         progress,
-        make("osu.Game.Screens.Play.ArgonKeyCounterDisplay", -36.0, -66.0, 1.0, 1.0, None, None, 36, 36),
-        make("osu.Game.Screens.Play.HUD.ArgonComboCounter", 36.0, -66.0, 1.3, 1.3, None, None, 12, 12),
-        make("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, 1.0, 1.0, None, None, 10, 10),
-        make("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, -1.0, 1.0, None, None, 34, 10),
+        make_hud_comp("osu.Game.Screens.Play.ArgonKeyCounterDisplay", -36.0, -66.0, 1.0, 1.0, None, None, 36, 36),
     ]
+}
+
+fn default_argon_osu_hud_components() -> Vec<SerialisedDrawableInfo> {
+    vec![
+        make_hud_comp("osu.Game.Screens.Play.HUD.ArgonComboCounter", 36.0, -66.0, 1.3, 1.3, None, None, 12, 12),
+        make_hud_comp("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, 1.0, 1.0, None, None, 10, 10),
+        make_hud_comp("osu.Game.Screens.Play.HUD.HitErrorMeters.BarHitErrorMeter", 0.0, 0.0, -1.0, 1.0, None, None, 34, 10),
+    ]
+}
+
+/// Matches osu!lazer `ArgonSkin.GetDrawableComponent(MainHUDComponents)` when `MainHUDComponents.json` is absent
+pub fn default_argon_hud_components() -> Vec<SerialisedDrawableInfo> {
+    let mut list = default_argon_global_hud_components();
+    list.extend(default_argon_osu_hud_components());
+    list
 }

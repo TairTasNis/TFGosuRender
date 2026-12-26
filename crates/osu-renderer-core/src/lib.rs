@@ -678,4 +678,58 @@ mod tests {
             vec![[253, 161, 255, 255], [194, 161, 255, 255]]
         );
     }
+
+    #[test]
+    fn test_main_hud_components_parsing_edge_cases() {
+        use super::skin::parse_main_hud_components;
+
+        // 1. UTF-8 BOM + partial global-only section falls back to default osu ruleset components
+        let bom_global_only = b"\xEF\xBB\xBF{
+            \"Version\": 1,
+            \"DrawableInfo\": {
+                \"Global\": [
+                    {
+                        \"Type\": \"osu.Game.Screens.Play.HUD.PerformancePointsCounter, osu.Game\",
+                        \"Position\": { \"X\": -120.5, \"Y\": 12.25 },
+                        \"Anchor\": \"TopRight\",
+                        \"Origin\": \"TopRight\",
+                        \"Scale\": null,
+                        \"Settings\": null,
+                        \"Children\": null
+                    }
+                ]
+            }
+        }";
+        let comps = parse_main_hud_components(bom_global_only, false).expect("should parse BOM global-only JSON");
+        assert_eq!(comps[0].short_type(), "TrianglesPerformancePointsCounter");
+        assert!((comps[0].position.x - (-120.5)).abs() < 1e-4);
+        assert_eq!(comps[0].anchor, 33);
+        assert_eq!(comps[0].origin, 33);
+        assert!((comps[0].scale.x - 1.0).abs() < 1e-4);
+        assert!(comps.iter().any(|c| c.short_type() == "LegacyDefaultComboCounter"));
+
+        // 2. Legacy v0 naked array format + LegacyComboCounter migration
+        let v0_array = br#"[
+            {
+                "Type": "osu.Game.Skinning.LegacyComboCounter, osu.Game",
+                "Position": { "x": 15.0, "y": -20.0 },
+                "Anchor": 12,
+                "Origin": 12
+            }
+        ]"#;
+        let v0_comps = parse_main_hud_components(v0_array, false).expect("should parse v0 naked array");
+        assert_eq!(v0_comps.len(), 1);
+        assert_eq!(v0_comps[0].short_type(), "LegacyDefaultComboCounter");
+
+        // 3. Explicit empty osu section stays empty (user intentionally cleared osu HUD)
+        let explicit_empty_osu = br#"{
+            "Version": 1,
+            "DrawableInfo": {
+                "global": [],
+                "osu": []
+            }
+        }"#;
+        let empty_comps = parse_main_hud_components(explicit_empty_osu, false).expect("should parse empty sections");
+        assert!(empty_comps.is_empty());
+    }
 }

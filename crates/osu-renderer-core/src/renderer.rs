@@ -630,17 +630,29 @@ impl SkinGpuAssets {
         }
 
         let mut custom_sprites = HashMap::new();
-        for comp in &skin.main_hud_components {
-            if comp.short_type() == "SkinnableSprite" {
-                if let Some(sname) = comp.settings.get("sprite_name").and_then(|v| v.as_str()) {
-                    if !custom_sprites.contains_key(sname) {
-                        if let Some(reg) = upload_tex(gpu, skin, sname, ui_max) {
-                            custom_sprites.insert(sname.to_string(), reg);
+        fn preload_skinnable_sprites(
+            comps: &[SerialisedDrawableInfo],
+            gpu: &mut GpuContext,
+            skin: &SkinPackage,
+            ui_max: Option<(f32, f32)>,
+            custom_sprites: &mut HashMap<String, AtlasRegion>,
+        ) {
+            for comp in comps {
+                if comp.short_type() == "SkinnableSprite" {
+                    if let Some(sname) = comp.settings.get("sprite_name").and_then(|v| v.as_str()) {
+                        if !custom_sprites.contains_key(sname) {
+                            if let Some(reg) = upload_tex(gpu, skin, sname, ui_max) {
+                                custom_sprites.insert(sname.to_string(), reg);
+                            }
                         }
                     }
                 }
+                if !comp.children.is_empty() {
+                    preload_skinnable_sprites(&comp.children, gpu, skin, ui_max, custom_sprites);
+                }
             }
         }
+        preload_skinnable_sprites(&skin.main_hud_components, gpu, skin, ui_max, &mut custom_sprites);
 
         let font_hitcircle = load_font_set(
             gpu,
@@ -3694,7 +3706,7 @@ impl ReplayRenderer {
         alpha: f32,
     ) {
         let mut has_skin_pp = false;
-        let mut score_bounds: Option<(f32, f32, f32, f32)> = None;
+        let mut lowest_top_right_y: Option<f32> = None;
 
         // Combo burst behind HUD (runs on real-time clock)
         if cfg.show_combo_burst && real_time_ms >= tracker.comboburst_start_ms && real_time_ms <= tracker.comboburst_start_ms + 1100.0 {
@@ -3729,7 +3741,25 @@ impl ReplayRenderer {
             }
         }
 
-        for comp in &skin.main_hud_components {
+        let mut flat_comps: Vec<&SerialisedDrawableInfo> = Vec::with_capacity(skin.main_hud_components.len());
+        fn flatten_hud_comps<'a>(src: &'a [SerialisedDrawableInfo], out: &mut Vec<&'a SerialisedDrawableInfo>) {
+            for c in src {
+                out.push(c);
+                if !c.children.is_empty() {
+                    flatten_hud_comps(&c.children, out);
+                }
+            }
+        }
+        flatten_hud_comps(&skin.main_hud_components, &mut flat_comps);
+
+        let track_top_right = |anchor: u32, bottom_y: f32, lowest: &mut Option<f32>| {
+            // Matches osu!lazer HUDOverlay.cs: TopRight anchored elements push TopRightElements (ModDisplay) down.
+            if (anchor & 1) != 0 && (anchor & 32) != 0 && bottom_y.is_finite() {
+                *lowest = Some(lowest.map_or(bottom_y, |prev| prev.max(bottom_y)));
+            }
+        };
+
+        for comp in flat_comps {
             if comp.scale.x.abs() < 1e-4 || comp.scale.y.abs() < 1e-4 {
                 continue;
             }
@@ -3739,18 +3769,29 @@ impl ReplayRenderer {
                 "LegacyPerformancePointsCounter"
                     | "TrianglesPerformancePointsCounter"
                     | "ArgonPerformancePointsCounter"
+                    | "PerformancePointsCounter"
+                    | "DefaultPerformancePointsCounter"
             ) {
                 has_skin_pp = true;
                 if !cfg.show_pp_counter {
                     continue;
                 }
             }
-            if (stype == "BarHitErrorMeter" || stype == "LegacyBarHitErrorMeter" || stype == "ColourHitErrorMeter")
-                && !cfg.show_hit_error_meter
+            if matches!(
+                stype,
+                "BarHitErrorMeter" | "LegacyBarHitErrorMeter" | "ColourHitErrorMeter"
+            ) && !cfg.show_hit_error_meter
             {
                 continue;
             }
-            if matches!(stype, "LegacyKeyCounterDisplay" | "ArgonKeyCounterDisplay") && !cfg.show_key_counter {
+            if matches!(
+                stype,
+                "LegacyKeyCounterDisplay"
+                    | "ArgonKeyCounterDisplay"
+                    | "FlowKeyCounterDisplay"
+                    | "DefaultKeyCounterDisplay"
+            ) && !cfg.show_key_counter
+            {
                 continue;
             }
             if stype == "SpectatorList" || stype == "DrawableGameplayLeaderboard" {
@@ -3768,22 +3809,12 @@ impl ReplayRenderer {
                     let digits = if skin.ini.version >= 2.0 { 7 } else { 8 };
                     let score_i = tracker.displayed_score.round().max(0.0) as i64;
                     let text = format!("{score_i:0width$}", width = digits);
-                    let margin_x = if ox >= 0.75 {
-                        -10.0 * sx
-                    } else if ox <= 0.25 {
-                        10.0 * sx
-                    } else {
-                        0.0
-                    };
-                    let pos = Vec2::new(anchor_pos.x + margin_x, anchor_pos.y);
+                    // Matches LegacyScoreCounter.cs: Margin = { Horizontal = 10 }
+                    let pos = anchor_pos + rotated_vec2(Vec2::new((1.0 - 2.0 * ox) * 10.0 * sx, 0.0), rot);
                     let (sw, sh) = self.assets.font_score.measure(&text, None);
                     if sw > 0.0 && sh > 0.0 {
-                        score_bounds = Some((
-                            pos.x - ox * sw * sx,
-                            pos.x + (1.0 - ox) * sw * sx,
-                            pos.y - oy * sh * sx,
-                            pos.y + (1.0 - oy) * sh * sx,
-                        ));
+                        let bottom_y = rotated_box_bottom_y(pos, [ox, oy], Vec2::new(sw, sh), sx, sy, rot);
+                        track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
                     }
                     push_font_string(
                         normal,
@@ -3799,21 +3830,17 @@ impl ReplayRenderer {
                 }
                 "LegacyAccuracyCounter" => {
                     let text = format!("{:.2}%", hud.accuracy);
-                    let margin_x = if ox >= 0.75 {
-                        -17.0 * sx
-                    } else if ox <= 0.25 {
-                        17.0 * sx
-                    } else {
-                        0.0
-                    };
-                    let margin_y = if oy <= 0.25 {
-                        9.0 * sy
-                    } else if oy >= 0.75 {
-                        -9.0 * sy
-                    } else {
-                        0.0
-                    };
-                    let pos = Vec2::new(anchor_pos.x + margin_x, anchor_pos.y + margin_y);
+                    // Matches LegacyAccuracyCounter.cs: Margin = { Vertical = 9, Horizontal = 17 }
+                    let pos = anchor_pos
+                        + rotated_vec2(
+                            Vec2::new((1.0 - 2.0 * ox) * 17.0 * sx, (1.0 - 2.0 * oy) * 9.0 * sy),
+                            rot,
+                        );
+                    let (sw, sh) = self.assets.font_score.measure(&text, None);
+                    if sw > 0.0 && sh > 0.0 {
+                        let bottom_y = rotated_box_bottom_y(pos, [ox, oy], Vec2::new(sw, sh), sx, sy, rot);
+                        track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
+                    }
                     push_font_string(
                         normal,
                         &self.assets.font_score,
@@ -3826,10 +3853,32 @@ impl ReplayRenderer {
                         None,
                     );
                 }
-                "LegacyDefaultComboCounter" => {
+                "DefaultAccuracyCounter" => {
+                    let text = format!("{:.2}%", hud.accuracy);
+                    let font_px = 26.0 * sy.abs();
+                    let (tw, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &text, font_px);
+                    track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
+                    let _ = tw;
+                    self.gpu.atlas.push_text_instances(
+                        &self.gpu.queue,
+                        normal,
+                        &text,
+                        anchor_pos.to_array(),
+                        font_px,
+                        ox,
+                        oy,
+                        [0.66, 0.85, 1.0, alpha],
+                    );
+                }
+                "LegacyDefaultComboCounter" | "LegacyComboCounter" => {
                     let c = hud.combo;
                     if c > 0 {
-                        let base_pos = Vec2::new(anchor_pos.x + 10.0 * v_scale, anchor_pos.y - 10.0 * v_scale);
+                        // Matches LegacyDefaultComboCounter.cs: Margin = new MarginPadding(10)
+                        let base_pos = anchor_pos
+                            + rotated_vec2(
+                                Vec2::new((1.0 - 2.0 * ox) * 10.0 * sx, (1.0 - 2.0 * oy) * 10.0 * sy),
+                                rot,
+                            );
                         let pop_dt = real_time_ms - tracker.combo_pop_start_ms;
                         // Match osu!lazer LegacyDefaultComboCounter: hold previous value for 160ms while new value pops in
                         let shown_c = if pop_dt >= 0.0 && pop_dt < 160.0 && tracker.combo_prev_val > 0 && c == tracker.combo_pop_val {
@@ -3848,6 +3897,11 @@ impl ReplayRenderer {
                             1.0
                         };
                         let text = format!("{shown_c}x");
+                        let (cw, ch) = self.assets.font_combo.measure(&text, None);
+                        if cw > 0.0 && ch > 0.0 {
+                            let bottom_y = rotated_box_bottom_y(base_pos, [ox, oy], Vec2::new(cw, ch), sx, sy, rot);
+                            track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
+                        }
                         push_font_string(
                             normal,
                             &self.assets.font_combo,
@@ -3890,17 +3944,17 @@ impl ReplayRenderer {
                         let p = ((time_ms - first_t) / (last_t - first_t)).clamp(0.0, 1.0) as f32;
                         (p, [1.0, 1.0, 1.0, 0.6 * alpha])
                     };
-                    let ring_sz = 33.0 * v_scale * comp.scale.x;
-                    // Anchor center adjusted from Origin
-                    let center = Vec2::new(
-                        anchor_pos.x + (0.5 - ox) * ring_sz,
-                        anchor_pos.y + (0.5 - oy) * ring_sz,
-                    );
+                    let native_sz = Vec2::splat(33.0);
+                    let center = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, 16.5, 16.5);
+                    let ring_w = 33.0 * sx.abs();
+                    let ring_h = 33.0 * sy.abs();
+                    let bottom_y = rotated_box_bottom_y(anchor_pos, [ox, oy], native_sz, sx, sy, rot);
+                    track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
                     normal.push(SpriteInstance {
                         pos: center.to_array(),
-                        size: [ring_sz * 0.92, ring_sz * 0.92],
+                        size: [ring_w * 0.92, ring_h * 0.92],
                         origin: [0.5, 0.5],
-                        rotation: 0.0,
+                        rotation: rot,
                         uv_rect: [0.0; 4],
                         color: col,
                         atlas_layer: 0,
@@ -3910,9 +3964,9 @@ impl ReplayRenderer {
                     // White border ring + center dot
                     normal.push(SpriteInstance {
                         pos: center.to_array(),
-                        size: [ring_sz, ring_sz],
+                        size: [ring_w, ring_h],
                         origin: [0.5, 0.5],
-                        rotation: 0.0,
+                        rotation: rot,
                         uv_rect: [0.0; 4],
                         color: [1.0, 1.0, 1.0, alpha],
                         atlas_layer: 0,
@@ -3921,9 +3975,9 @@ impl ReplayRenderer {
                     });
                     normal.push(SpriteInstance {
                         pos: center.to_array(),
-                        size: [4.0 * v_scale, 4.0 * v_scale],
+                        size: [4.0 * sx.abs(), 4.0 * sy.abs()],
                         origin: [0.5, 0.5],
-                        rotation: 0.0,
+                        rotation: rot,
                         uv_rect: [0.0; 4],
                         color: [1.0, 1.0, 1.0, alpha],
                         atlas_layer: 0,
@@ -3932,10 +3986,39 @@ impl ReplayRenderer {
                     });
                 }
                 "LegacyHealthDisplay" => {
-                    self.push_health_bar(normal, add, anchor_pos, sx, sy, tracker.displayed_health as f32, time_ms, alpha);
+                    self.push_health_bar(
+                        normal,
+                        add,
+                        anchor_pos,
+                        [ox, oy],
+                        rot,
+                        sx,
+                        sy,
+                        tracker.displayed_health as f32,
+                        time_ms,
+                        alpha,
+                    );
                 }
                 "LegacyKeyCounterDisplay" => {
                     self.push_key_counter(normal, anchor_pos, [ox, oy], rot, sx, sy, time_ms, sim, hud, skin, alpha);
+                }
+                "FlowKeyCounterDisplay" => {
+                    self.push_flow_key_counter(
+                        normal,
+                        anchor_pos,
+                        [ox, oy],
+                        rot,
+                        sx,
+                        sy,
+                        comp,
+                        time_ms,
+                        clock_rate,
+                        sim,
+                        alpha,
+                    );
+                }
+                "DefaultKeyCounterDisplay" => {
+                    self.push_default_key_counter(normal, anchor_pos, [ox, oy], rot, sx, sy, time_ms, sim, hud, alpha);
                 }
                 "BarHitErrorMeter" => {
                     self.push_hit_error_meter(
@@ -3971,42 +4054,69 @@ impl ReplayRenderer {
                         alpha,
                     );
                 }
+                "ColourHitErrorMeter" => {
+                    self.push_colour_hit_error_meter(
+                        normal,
+                        anchor_pos,
+                        [ox, oy],
+                        rot,
+                        sx,
+                        sy,
+                        comp,
+                        sim,
+                        time_ms,
+                        alpha,
+                    );
+                }
+                "BPMCounter" => {
+                    let bpm = active_bpm_at(beatmap, time_ms) * clock_rate;
+                    let txt = format!("{:.0} BPM", bpm.round());
+                    let font_px = 18.0 * sy.abs();
+                    let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &txt, font_px);
+                    track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
+                    self.gpu.atlas.push_text_instances(
+                        &self.gpu.queue,
+                        normal,
+                        &txt,
+                        anchor_pos.to_array(),
+                        font_px,
+                        ox,
+                        oy,
+                        [0.66, 0.85, 1.0, alpha],
+                    );
+                }
                 "LegacyPerformancePointsCounter"
                 | "TrianglesPerformancePointsCounter"
-                | "ArgonPerformancePointsCounter" => {
-                    let mut pp_pos = anchor_pos;
-                    if ox >= 0.75 {
-                        if let Some((sl, sr, st, sb)) = score_bounds {
-                            if pp_pos.y >= st - 12.0 * v_scale
-                                && pp_pos.y <= sb + 12.0 * v_scale
-                                && pp_pos.x > sl - 8.0 * v_scale
-                                && pp_pos.x <= sr
-                            {
-                                pp_pos.x = sl - 8.0 * v_scale;
-                            }
-                        }
-                    }
-                    if stype == "ArgonPerformancePointsCounter" {
-                        let pp_i = tracker.displayed_pp.round() as i64;
+                | "ArgonPerformancePointsCounter"
+                | "PerformancePointsCounter"
+                | "DefaultPerformancePointsCounter" => {
+                    let pp_i = tracker.displayed_pp.round() as i64;
+                    if matches!(stype, "ArgonPerformancePointsCounter" | "DefaultPerformancePointsCounter") {
                         let txt = format!("{pp_i} pp");
+                        let font_px = 26.0 * sy.abs();
+                        let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &txt, font_px);
+                        track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
                         self.gpu.atlas.push_text_instances(
                             &self.gpu.queue,
                             normal,
                             &txt,
-                            pp_pos.to_array(),
-                            26.0 * sy.abs(),
+                            anchor_pos.to_array(),
+                            font_px,
                             ox,
                             oy,
                             [0.86, 0.93, 1.0, alpha],
                         );
                     } else {
-                        self.push_pp_value(normal, tracker.displayed_pp.round() as i64, pp_pos, [ox, oy], rot, sx, alpha);
+                        let pp_h = self.push_pp_value(normal, pp_i, anchor_pos, [ox, oy], rot, sx, sy, alpha);
+                        track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * pp_h, &mut lowest_top_right_y);
                     }
                 }
-                "ArgonScoreCounter" | "TrianglesScoreCounter" => {
+                "ArgonScoreCounter" | "TrianglesScoreCounter" | "DefaultScoreCounter" => {
                     let score_i = tracker.displayed_score.round().max(0.0) as i64;
                     let text = format!("{score_i:07}");
                     let font_px = 42.0 * sy.abs();
+                    let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &text, font_px);
+                    track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
                     self.gpu.atlas.push_text_instances(
                         &self.gpu.queue,
                         normal,
@@ -4021,6 +4131,8 @@ impl ReplayRenderer {
                 "ArgonAccuracyCounter" | "TrianglesAccuracyCounter" => {
                     let text = format!("{:.2}%", hud.accuracy);
                     let font_px = 30.0 * sy.abs();
+                    let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &text, font_px);
+                    track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
                     self.gpu.atlas.push_text_instances(
                         &self.gpu.queue,
                         normal,
@@ -4032,11 +4144,13 @@ impl ReplayRenderer {
                         [1.0, 1.0, 1.0, alpha],
                     );
                 }
-                "ArgonComboCounter" | "TrianglesComboCounter" => {
+                "ArgonComboCounter" | "TrianglesComboCounter" | "DefaultComboCounter" => {
                     let c = hud.combo;
                     if c > 0 {
                         let text = format!("{c}x");
                         let font_px = 38.0 * sy.abs();
+                        let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &text, font_px);
+                        track_top_right(comp.anchor, anchor_pos.y + (1.0 - oy) * th.max(font_px), &mut lowest_top_right_y);
                         self.gpu.atlas.push_text_instances(
                             &self.gpu.queue,
                             normal,
@@ -4049,15 +4163,17 @@ impl ReplayRenderer {
                         );
                     }
                 }
-                "ArgonHealthDisplay" => {
+                "ArgonHealthDisplay" | "TrianglesHealthDisplay" | "DefaultHealthDisplay" => {
                     let use_rel = comp.settings.get("use_relative_size").and_then(|v| v.as_bool()).unwrap_or(false);
                     let raw_w = comp.width.unwrap_or(if use_rel { 0.35 } else { 300.0 });
-                    let bar_w = if use_rel { raw_w * v_w * sx.abs() } else { raw_w * sx.abs() };
-                    let bar_h = comp.settings.get("bar_height").and_then(|v| v.as_f64()).unwrap_or(24.0) as f32 * sy.abs();
-                    let cx = anchor_pos.x + (0.5 - ox) * bar_w;
-                    let cy = anchor_pos.y + (0.5 - oy) * bar_h;
+                    let native_w = if use_rel { raw_w * v_w } else { raw_w };
+                    let native_h = comp.settings.get("bar_height").and_then(|v| v.as_f64()).unwrap_or(24.0) as f32;
+                    let native_sz = Vec2::new(native_w, native_h);
+                    let center = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, native_w * 0.5, native_h * 0.5);
+                    let bar_w = native_w * sx.abs();
+                    let bar_h = native_h * sy.abs();
                     normal.push(SpriteInstance {
-                        pos: [cx, cy],
+                        pos: center.to_array(),
                         size: [bar_w, bar_h],
                         origin: [0.5, 0.5],
                         rotation: rot,
@@ -4068,18 +4184,27 @@ impl ReplayRenderer {
                         extra: [0.0; 4],
                     });
                     let hp_c = (tracker.displayed_health as f32).clamp(0.0, 1.0);
-                    let fill_w = (bar_w - 6.0 * v_scale).max(0.0) * hp_c;
-                    let fill_h = (bar_h * 0.48).max(4.0 * v_scale);
-                    if fill_w > 0.5 {
-                        let left_x = cx - bar_w * 0.5 + 3.0 * v_scale;
+                    let inner_w = (native_w - 6.0).max(0.0) * hp_c;
+                    let inner_h = (native_h * 0.48).max(4.0);
+                    if inner_w > 0.5 {
+                        let fill_c = hud_local_to_world(
+                            anchor_pos,
+                            [ox, oy],
+                            native_sz,
+                            sx,
+                            sy,
+                            rot,
+                            3.0 + inner_w * 0.5,
+                            native_h * 0.5,
+                        );
                         let fill_col = if hp_c < 0.25 {
                             [1.0, 0.32, 0.32, alpha]
                         } else {
                             [0.95, 0.98, 1.0, alpha]
                         };
                         normal.push(SpriteInstance {
-                            pos: [left_x + fill_w * 0.5, cy],
-                            size: [fill_w, fill_h],
+                            pos: fill_c.to_array(),
+                            size: [inner_w * sx.abs(), inner_h * sy.abs()],
                             origin: [0.5, 0.5],
                             rotation: rot,
                             uv_rect: [0.0; 4],
@@ -4091,8 +4216,8 @@ impl ReplayRenderer {
                     }
                 }
                 "ArgonWedgePiece" => {
-                    let bw = comp.width.unwrap_or(360.0) * sx.abs();
-                    let bh = comp.height.unwrap_or(72.0) * sy.abs();
+                    let bw = comp.width.unwrap_or(360.0) * sx;
+                    let bh = comp.height.unwrap_or(72.0) * sy;
                     normal.push(SpriteInstance {
                         pos: anchor_pos.to_array(),
                         size: [bw, bh],
@@ -4106,8 +4231,8 @@ impl ReplayRenderer {
                     });
                 }
                 "BoxElement" => {
-                    let bw = comp.width.unwrap_or(45.0) * sx.abs();
-                    let bh = comp.height.unwrap_or(3.0) * sy.abs();
+                    let bw = comp.width.unwrap_or(45.0) * sx;
+                    let bh = comp.height.unwrap_or(3.0) * sy;
                     let col = comp
                         .settings
                         .get("accent_colour")
@@ -4126,25 +4251,29 @@ impl ReplayRenderer {
                         extra: [0.0; 4],
                     });
                 }
-                "ArgonSongProgress" | "TrianglesSongProgress" => {
+                "ArgonSongProgress" | "TrianglesSongProgress" | "DefaultSongProgress" => {
+                    // Matches osu!lazer ArgonSongProgress.cs: bar_height = 10, info height = 18, content height = 38.
                     let first_t = beatmap.first_object_time;
                     let last_t = beatmap.last_object_end_time.max(first_t + 1.0);
                     let prog = ((time_ms - first_t) / (last_t - first_t)).clamp(0.0, 1.0) as f32;
                     let use_rel = comp.settings.get("use_relative_size").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let show_time = comp.settings.get("show_time").and_then(|v| v.as_bool()).unwrap_or(true);
                     let raw_w = comp.width.unwrap_or(if use_rel { 0.9 } else { 600.0 });
-                    let bar_w = if use_rel { raw_w * v_w * sx.abs() } else { raw_w * sx.abs() };
-                    let bar_h = 8.0 * sy.abs();
+                    let native_w = if use_rel { raw_w * v_w } else { raw_w };
+                    let bar_h_native = 10.0_f32;
+                    let native_h = if show_time { 38.0 } else { 20.0 };
+                    let native_sz = Vec2::new(native_w, native_h);
+                    let bar_ly = native_h - bar_h_native * 0.5;
                     let col = comp
                         .settings
                         .get("accent_colour")
                         .and_then(|v| v.as_str())
                         .map(|s| parse_hex_rgba(s, alpha))
                         .unwrap_or([1.0, 1.0, 1.0, alpha]);
-                    let cx = anchor_pos.x + (0.5 - ox) * bar_w;
-                    let cy = anchor_pos.y + (0.5 - oy) * bar_h;
+                    let bar_c = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, native_w * 0.5, bar_ly);
                     normal.push(SpriteInstance {
-                        pos: [cx, cy],
-                        size: [bar_w, bar_h],
+                        pos: bar_c.to_array(),
+                        size: [native_w * sx.abs(), bar_h_native * sy.abs()],
                         origin: [0.5, 0.5],
                         rotation: rot,
                         uv_rect: [0.0; 4],
@@ -4153,11 +4282,21 @@ impl ReplayRenderer {
                         flags: 1,
                         extra: [0.0; 4],
                     });
-                    let fw = bar_w * prog;
-                    if fw > 0.5 {
+                    let fw_native = native_w * prog;
+                    if fw_native * sx.abs() > 0.5 {
+                        let fill_c = hud_local_to_world(
+                            anchor_pos,
+                            [ox, oy],
+                            native_sz,
+                            sx,
+                            sy,
+                            rot,
+                            fw_native * 0.5,
+                            bar_ly,
+                        );
                         normal.push(SpriteInstance {
-                            pos: [cx - bar_w * 0.5 + fw * 0.5, cy],
-                            size: [fw, bar_h],
+                            pos: fill_c.to_array(),
+                            size: [fw_native * sx.abs(), bar_h_native * sy.abs()],
                             origin: [0.5, 0.5],
                             rotation: rot,
                             uv_rect: [0.0; 4],
@@ -4167,43 +4306,47 @@ impl ReplayRenderer {
                             extra: [0.0; 4],
                         });
                     }
-                    let show_time = comp.settings.get("show_time").and_then(|v| v.as_bool()).unwrap_or(true);
                     if show_time {
                         let cur_s = ((time_ms - first_t).max(0.0) / 1000.0).floor() as i64;
                         let tot_s = ((last_t - first_t).max(0.0) / 1000.0).ceil() as i64;
                         let left_txt = format!("{}:{:02}", cur_s / 60, cur_s % 60);
                         let right_txt = format!("{}:{:02}", tot_s / 60, tot_s % 60);
-                        let text_y = cy - bar_h * 0.5 - 6.0 * v_scale;
+                        let lp = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, 0.0, 9.0);
+                        let rp = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, native_w, 9.0);
                         self.gpu.atlas.push_text_instances(
                             &self.gpu.queue,
                             normal,
                             &left_txt,
-                            [cx - bar_w * 0.5, text_y],
+                            lp.to_array(),
                             14.0 * sy.abs(),
                             0.0,
-                            1.0,
+                            0.5,
                             [1.0, 1.0, 1.0, 0.85 * alpha],
                         );
                         self.gpu.atlas.push_text_instances(
                             &self.gpu.queue,
                             normal,
                             &right_txt,
-                            [cx + bar_w * 0.5, text_y],
+                            rp.to_array(),
                             14.0 * sy.abs(),
                             1.0,
-                            1.0,
+                            0.5,
                             [1.0, 1.0, 1.0, 0.85 * alpha],
                         );
                     }
                 }
                 "ArgonKeyCounterDisplay" => {
-                    self.push_argon_key_counter(normal, anchor_pos, [ox, oy], sx.abs(), sy.abs(), time_ms, sim, hud, alpha);
+                    self.push_argon_key_counter(normal, anchor_pos, [ox, oy], rot, sx, sy, time_ms, sim, hud, alpha);
                 }
-                "DefaultRankDisplay" | "ArgonScoreRankDisplay" => {
-                    let bw = comp.width.unwrap_or(70.0) * sx.abs();
-                    let bh = comp.height.unwrap_or(40.0) * sy.abs();
-                    let cx = anchor_pos.x + (0.5 - ox) * bw;
-                    let cy = anchor_pos.y + (0.5 - oy) * bh;
+                "DefaultRankDisplay" | "ArgonScoreRankDisplay" | "ArgonRankDisplay" => {
+                    let native_w = comp.width.unwrap_or(70.0);
+                    let native_h = comp.height.unwrap_or(40.0);
+                    let native_sz = Vec2::new(native_w, native_h);
+                    let center = hud_local_to_world(anchor_pos, [ox, oy], native_sz, sx, sy, rot, native_w * 0.5, native_h * 0.5);
+                    let bw = native_w * sx.abs();
+                    let bh = native_h * sy.abs();
+                    let bottom_y = rotated_box_bottom_y(anchor_pos, [ox, oy], native_sz, sx, sy, rot);
+                    track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
                     let badge_col = match hud.rank.as_str() {
                         "X" | "XH" | "S" | "SH" => [0.22, 0.72, 0.98, 0.90 * alpha],
                         "A" => [0.35, 0.86, 0.42, 0.90 * alpha],
@@ -4212,7 +4355,7 @@ impl ReplayRenderer {
                         _ => [0.92, 0.30, 0.30, 0.90 * alpha],
                     };
                     normal.push(SpriteInstance {
-                        pos: [cx, cy],
+                        pos: center.to_array(),
                         size: [bw, bh],
                         origin: [0.5, 0.5],
                         rotation: rot,
@@ -4226,14 +4369,14 @@ impl ReplayRenderer {
                         &self.gpu.queue,
                         normal,
                         &hud.rank,
-                        [cx, cy],
+                        center.to_array(),
                         bh * 0.72,
                         0.5,
                         0.5,
                         [0.08, 0.09, 0.12, alpha],
                     );
                 }
-                "ArgonJudgementCounterDisplay" => {
+                "ArgonJudgementCounterDisplay" | "JudgementCounterDisplay" => {
                     let (mut c300, mut c100, mut c50, mut cmiss) = (0u32, 0u32, 0u32, 0u32);
                     for jev in &sim.judgement_events {
                         if jev.time > time_ms {
@@ -4247,26 +4390,44 @@ impl ReplayRenderer {
                             _ => {}
                         }
                     }
-                    let items = [
-                        (c300, [0.40, 0.80, 1.0, alpha]),
-                        (c100, [0.55, 0.90, 0.40, alpha]),
-                        (c50, [1.0, 0.80, 0.25, alpha]),
-                        (cmiss, [1.0, 0.35, 0.35, alpha]),
-                    ];
+                    let mode = comp.settings.get("mode").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let show_names = comp
+                        .settings
+                        .get("show_judgement_names")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(stype == "JudgementCounterDisplay");
                     let horizontal = comp.settings.get("flow_direction").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
-                    let step = 28.0 * v_scale;
-                    for (idx, (val, col)) in items.iter().enumerate() {
+                    let all_items = [
+                        ("300", c300, [0.40, 0.80, 1.0, alpha]),
+                        ("100", c100, [0.55, 0.90, 0.40, alpha]),
+                        ("50", c50, [1.0, 0.80, 0.25, alpha]),
+                        ("MISS", cmiss, [1.0, 0.35, 0.35, alpha]),
+                    ];
+                    let items: Vec<_> = if mode == 3 {
+                        vec![all_items[3]]
+                    } else {
+                        all_items.to_vec()
+                    };
+                    let step_x = if show_names { 58.0 } else { 38.0 } * sx.abs();
+                    let step_y = 26.0 * sy.abs();
+                    let span = (items.len().saturating_sub(1)) as f32;
+                    for (idx, (label, val, col)) in items.iter().enumerate() {
                         let p = if horizontal {
-                            [anchor_pos.x + (idx as f32 - (ox * 3.0)) * step * 1.4, anchor_pos.y]
+                            [anchor_pos.x + (idx as f32 - ox * span) * step_x, anchor_pos.y]
                         } else {
-                            [anchor_pos.x, anchor_pos.y + (idx as f32 - (oy * 3.0)) * step]
+                            [anchor_pos.x, anchor_pos.y + (idx as f32 - oy * span) * step_y]
+                        };
+                        let txt = if show_names {
+                            format!("{val} {label}")
+                        } else {
+                            val.to_string()
                         };
                         self.gpu.atlas.push_text_instances(
                             &self.gpu.queue,
                             normal,
-                            &val.to_string(),
+                            &txt,
                             p,
-                            18.0 * sy.abs(),
+                            17.0 * sy.abs(),
                             ox,
                             oy,
                             *col,
@@ -4275,6 +4436,9 @@ impl ReplayRenderer {
                 }
                 "LegacyRankDisplay" => {
                     if let Some(&reg) = self.assets.grades_small.get(&hud.rank).or_else(|| self.assets.grades.get(&hud.rank)) {
+                        let native_sz = Vec2::new(reg.display_width(), reg.display_height());
+                        let bottom_y = rotated_box_bottom_y(anchor_pos, [ox, oy], native_sz, sx, sy, rot);
+                        track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
                         normal.push(SpriteInstance {
                             pos: anchor_pos.to_array(),
                             size: [reg.display_width() * sx, reg.display_height() * sy],
@@ -4291,6 +4455,9 @@ impl ReplayRenderer {
                 "SkinnableSprite" => {
                     if let Some(sname) = comp.settings.get("sprite_name").and_then(|v| v.as_str()) {
                         if let Some(&reg) = self.assets.custom_sprites.get(sname) {
+                            let native_sz = Vec2::new(reg.display_width(), reg.display_height());
+                            let bottom_y = rotated_box_bottom_y(anchor_pos, [ox, oy], native_sz, sx, sy, rot);
+                            track_top_right(comp.anchor, bottom_y, &mut lowest_top_right_y);
                             normal.push(SpriteInstance {
                                 pos: anchor_pos.to_array(),
                                 size: [reg.display_width() * sx, reg.display_height() * sy],
@@ -4334,7 +4501,7 @@ impl ReplayRenderer {
                         col,
                     );
                 }
-                "TrianglesUnstableRateCounter" => {
+                "TrianglesUnstableRateCounter" | "UnstableRateCounter" | "ArgonUnstableRateCounter" => {
                     let txt = format!("{:.0} UR", hud.unstable_rate);
                     self.gpu.atlas.push_text_instances(
                         &self.gpu.queue,
@@ -4354,24 +4521,29 @@ impl ReplayRenderer {
         // Default PP counter placement if enabled by user and skin doesn't explicitly place one
         if cfg.show_pp_counter && !has_skin_pp {
             let pp_pos = Vec2::new((v_w - 14.0) * v_scale, 82.0 * v_scale);
-            self.push_pp_value(
+            let pp_h = self.push_pp_value(
                 normal,
                 tracker.displayed_pp.round() as i64,
                 pp_pos,
                 [1.0, 0.0],
                 0.0,
                 0.68 * v_scale,
+                0.68 * v_scale,
                 alpha,
             );
+            track_top_right(33, pp_pos.y + pp_h, &mut lowest_top_right_y);
         }
 
-        // Active mod icons (top-right under accuracy / PP, matching osu!lazer ModDisplay)
+        // Active mod icons (top-right below lowest top-right HUD element, matching osu!lazer HUDOverlay.cs)
         if !mods.acronyms.is_empty() {
-            let mod_y = if cfg.show_pp_counter && !has_skin_pp {
+            let fallback_y = if cfg.show_pp_counter && !has_skin_pp {
                 128.0 * v_scale
             } else {
                 98.0 * v_scale
             };
+            let mod_y = lowest_top_right_y
+                .map(|y| (y + 24.0 * v_scale).clamp(26.0 * v_scale, (VIRTUAL_HEIGHT - 36.0) * v_scale))
+                .unwrap_or(fallback_y);
             self.push_mod_icons(
                 normal,
                 mods,
@@ -4462,11 +4634,14 @@ impl ReplayRenderer {
         pos: Vec2,
         origin: [f32; 2],
         rot: f32,
-        scale: f32,
+        sx: f32,
+        sy: f32,
         alpha: f32,
-    ) {
+    ) -> f32 {
+        let scale = sx.abs().min(sy.abs()).max(1e-4);
         if self.assets.font_score.pp_suffix.is_some() {
             let txt = format!("{pp_int}p");
+            let (_, th) = self.assets.font_score.measure(&txt, None);
             push_font_string(
                 normal,
                 &self.assets.font_score,
@@ -4478,6 +4653,7 @@ impl ReplayRenderer {
                 [1.0, 1.0, 1.0, alpha],
                 None,
             );
+            th * scale
         } else if self.assets.font_score.digits[0].is_some() {
             let num_str = format!("{pp_int}");
             let (nw, nh) = self.assets.font_score.measure(&num_str, None);
@@ -4485,8 +4661,9 @@ impl ReplayRenderer {
             let pp_font_px = (nh * scale).max(16.0) * 0.72;
             let (pp_w, _) = self.gpu.atlas.measure_text(&self.gpu.queue, "pp", pp_font_px);
             let total_w = nw * scale + gap + pp_w;
-            let start_x = pos.x - origin[0] * total_w;
-            let num_pos = Vec2::new(start_x, pos.y);
+            let total_h = nh * scale;
+            let num_local = Vec2::new(-origin[0] * total_w, 0.0);
+            let num_pos = pos + rotated_vec2(num_local, rot);
             push_font_string(
                 normal,
                 &self.assets.font_score,
@@ -4498,49 +4675,83 @@ impl ReplayRenderer {
                 [1.0, 1.0, 1.0, alpha],
                 None,
             );
-            let num_top_y = pos.y - origin[1] * (nh * scale);
+            let pp_local = Vec2::new(
+                -origin[0] * total_w + nw * scale + gap,
+                -origin[1] * total_h + (total_h - pp_font_px) * 0.62,
+            );
+            let pp_pos = pos + rotated_vec2(pp_local, rot);
             self.gpu.atlas.push_text_instances(
                 &self.gpu.queue,
                 normal,
                 "pp",
-                [start_x + nw * scale + gap, num_top_y + (nh * scale - pp_font_px) * 0.62],
+                pp_pos.to_array(),
                 pp_font_px,
                 0.0,
                 0.0,
                 [0.95, 0.72, 0.90, alpha],
             );
+            total_h
         } else {
             let txt = format!("{pp_int} pp");
+            let font_px = 26.0 * sy.abs();
+            let (_, th) = self.gpu.atlas.measure_text(&self.gpu.queue, &txt, font_px);
             self.gpu.atlas.push_text_instances(
                 &self.gpu.queue,
                 normal,
                 &txt,
                 pos.to_array(),
-                26.0 * scale,
+                font_px,
                 origin[0],
                 origin[1],
                 [1.0, 1.0, 1.0, alpha],
             );
+            th.max(font_px)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_health_bar(
         &self,
         normal: &mut Vec<SpriteInstance>,
         add: &mut Vec<SpriteInstance>,
-        pos: Vec2,
+        anchor_pos: Vec2,
+        origin: [f32; 2],
+        rot: f32,
         sx: f32,
         sy: f32,
         hp: f32,
         time_ms: f64,
         alpha: f32,
     ) {
+        let is_new = self.assets.scorebar_marker.is_some();
+        let fill_off_native = if is_new {
+            Vec2::new(7.5 * 1.6, 7.8 * 1.6)
+        } else {
+            Vec2::new(3.0 * 1.6, 10.0 * 1.6)
+        };
+        let bg_size = self
+            .assets
+            .scorebar_bg
+            .map(|r| Vec2::new(r.display_width(), r.display_height()))
+            .or_else(|| {
+                self.assets.scorebar_colour.as_ref().map(|seq| {
+                    let r = seq.frame_at(time_ms, true);
+                    Vec2::new(
+                        fill_off_native.x + r.display_width(),
+                        fill_off_native.y + r.display_height(),
+                    )
+                })
+            })
+            .unwrap_or(Vec2::new(640.0, 40.0));
+        let to_world = |lx: f32, ly: f32| hud_local_to_world(anchor_pos, origin, bg_size, sx, sy, rot, lx, ly);
+
         if let Some(bg) = self.assets.scorebar_bg {
+            let p = to_world(0.0, 0.0);
             normal.push(SpriteInstance {
-                pos: pos.to_array(),
+                pos: p.to_array(),
                 size: [bg.display_width() * sx, bg.display_height() * sy],
                 origin: [0.0, 0.0],
-                rotation: 0.0,
+                rotation: rot,
                 uv_rect: bg.uv_rect,
                 color: [1.0, 1.0, 1.0, alpha],
                 atlas_layer: bg.layer,
@@ -4548,13 +4759,6 @@ impl ReplayRenderer {
                 extra: [0.0; 4],
             });
         }
-
-        let is_new = self.assets.scorebar_marker.is_some();
-        let fill_off = if is_new {
-            Vec2::new(7.5 * 1.6 * sx, 7.8 * 1.6 * sy)
-        } else {
-            Vec2::new(3.0 * 1.6 * sx, 10.0 * 1.6 * sy)
-        };
 
         let hp_c = hp.clamp(0.0, 1.0);
         let fill_col = if is_new {
@@ -4571,39 +4775,44 @@ impl ReplayRenderer {
             [1.0, 1.0, 1.0, alpha]
         };
 
-        let mut fill_end_x = pos.x + fill_off.x;
-        let mut fill_mid_y = pos.y + fill_off.y;
+        let mut marker_lx = fill_off_native.x;
+        let mut marker_ly = fill_off_native.y;
         if let Some(ref seq) = self.assets.scorebar_colour {
             let reg = seq.frame_at(time_ms, true);
-            let full_w = reg.display_width() * sx;
-            let full_h = reg.display_height() * sy;
-            let cur_w = full_w * hp_c;
-            let fill_pos = pos + fill_off;
+            let full_w_native = reg.display_width();
+            let full_h_native = reg.display_height();
+            let cur_w_native = full_w_native * hp_c;
+            let fill_pos = to_world(fill_off_native.x, fill_off_native.y);
             let mut uv = reg.uv_rect;
             uv[2] = uv[0] + (uv[2] - uv[0]) * hp_c;
             normal.push(SpriteInstance {
                 pos: fill_pos.to_array(),
-                size: [cur_w, full_h],
+                size: [cur_w_native * sx, full_h_native * sy],
                 origin: [0.0, 0.0],
-                rotation: 0.0,
+                rotation: rot,
                 uv_rect: uv,
                 color: fill_col,
                 atlas_layer: reg.layer,
                 flags: 0,
                 extra: [0.0; 4],
             });
-            fill_end_x = fill_pos.x + cur_w;
-            fill_mid_y = if is_new { fill_pos.y + full_h * 0.5 } else { fill_pos.y };
+            marker_lx = fill_off_native.x + cur_w_native;
+            marker_ly = if is_new {
+                fill_off_native.y + full_h_native * 0.5
+            } else {
+                fill_off_native.y
+            };
         }
 
+        let marker_pos = to_world(marker_lx, marker_ly);
         if is_new {
             if let Some(mk) = self.assets.scorebar_marker {
                 let dst = if hp_c >= 0.5 { add } else { normal };
                 dst.push(SpriteInstance {
-                    pos: [fill_end_x, fill_mid_y],
+                    pos: marker_pos.to_array(),
                     size: [mk.display_width() * sx, mk.display_height() * sy],
                     origin: [0.5, 0.5],
-                    rotation: 0.0,
+                    rotation: rot,
                     uv_rect: mk.uv_rect,
                     color: fill_col,
                     atlas_layer: mk.layer,
@@ -4621,10 +4830,10 @@ impl ReplayRenderer {
             };
             if let Some(ki_reg) = ki {
                 normal.push(SpriteInstance {
-                    pos: [fill_end_x, fill_mid_y],
+                    pos: marker_pos.to_array(),
                     size: [ki_reg.display_width() * sx, ki_reg.display_height() * sy],
                     origin: [0.5, 0.5],
-                    rotation: 0.0,
+                    rotation: rot,
                     uv_rect: ki_reg.uv_rect,
                     color: [1.0, 1.0, 1.0, alpha],
                     atlas_layer: ki_reg.layer,
@@ -4745,11 +4954,13 @@ impl ReplayRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_argon_key_counter(
         &mut self,
         normal: &mut Vec<SpriteInstance>,
         anchor_pos: Vec2,
         origin: [f32; 2],
+        rot: f32,
         sx: f32,
         sy: f32,
         time_ms: f64,
@@ -4764,16 +4975,16 @@ impl ReplayRenderer {
             ("M1", hud.m1_count, btns.m1_pressed(), [0.95, 0.45, 0.78, alpha]),
             ("M2", hud.m2_count, btns.m2_pressed(), [0.95, 0.45, 0.78, alpha]),
         ];
-        let bw = 38.0 * sx;
-        let bh = 42.0 * sy;
-        let gap = 4.0 * sx;
-        let total_w = bw * 4.0 + gap * 3.0;
-        let start_x = anchor_pos.x - origin[0] * total_w;
-        let top_y = anchor_pos.y - origin[1] * bh;
+        // Matches osu!lazer ArgonKeyCounter.cs: WIDTH = 52.5, HEIGHT = 45.0, spacing = 2.0
+        let bw = 52.5_f32;
+        let bh = 45.0_f32;
+        let gap = 2.0_f32;
+        let total_sz = Vec2::new(bw * 4.0 + gap * 3.0, bh);
+        let to_world = |lx: f32, ly: f32| hud_local_to_world(anchor_pos, origin, total_sz, sx, sy, rot, lx, ly);
 
         for (i, (label, cnt, pressed, col)) in keys.iter().enumerate() {
-            let cx = start_x + i as f32 * (bw + gap) + bw * 0.5;
-            let cy = top_y + bh * 0.5;
+            let lx = i as f32 * (bw + gap) + bw * 0.5;
+            let c_pos = to_world(lx, bh * 0.5);
             let bg = if *pressed {
                 [col[0], col[1], col[2], 0.85 * alpha]
             } else {
@@ -4785,10 +4996,86 @@ impl ReplayRenderer {
                 [1.0, 1.0, 1.0, 0.90 * alpha]
             };
             normal.push(SpriteInstance {
-                pos: [cx, cy],
-                size: [bw, bh],
+                pos: c_pos.to_array(),
+                size: [bw * sx.abs(), bh * sy.abs()],
                 origin: [0.5, 0.5],
-                rotation: 0.0,
+                rotation: rot,
+                uv_rect: [0.0; 4],
+                color: bg,
+                atlas_layer: 0,
+                flags: 1,
+                extra: [0.0; 4],
+            });
+            let lbl_pos = to_world(lx, bh * 0.32);
+            let cnt_pos = to_world(lx, bh * 0.72);
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue,
+                normal,
+                label,
+                lbl_pos.to_array(),
+                13.0 * sy.abs(),
+                0.5,
+                0.5,
+                fg,
+            );
+            self.gpu.atlas.push_text_instances(
+                &self.gpu.queue,
+                normal,
+                &cnt.to_string(),
+                cnt_pos.to_array(),
+                14.0 * sy.abs(),
+                0.5,
+                0.5,
+                fg,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_default_key_counter(
+        &mut self,
+        normal: &mut Vec<SpriteInstance>,
+        anchor_pos: Vec2,
+        origin: [f32; 2],
+        rot: f32,
+        sx: f32,
+        sy: f32,
+        time_ms: f64,
+        sim: &SimulationResult,
+        hud: &HudSnapshot,
+        alpha: f32,
+    ) {
+        let (_, btns) = interpolate_cursor_pf(&sim.frames, time_ms);
+        let keys = [
+            ("K1", hud.k1_count, btns.k1_pressed()),
+            ("K2", hud.k2_count, btns.k2_pressed()),
+            ("M1", hud.m1_count, btns.m1_pressed()),
+            ("M2", hud.m2_count, btns.m2_pressed()),
+        ];
+        let bw = 42.0_f32;
+        let bh = 42.0_f32;
+        let gap = 4.0_f32;
+        let total_sz = Vec2::new(bw * 4.0 + gap * 3.0, bh);
+        let to_world = |lx: f32, ly: f32| hud_local_to_world(anchor_pos, origin, total_sz, sx, sy, rot, lx, ly);
+
+        for (i, (label, cnt, pressed)) in keys.iter().enumerate() {
+            let lx = i as f32 * (bw + gap) + bw * 0.5;
+            let c_pos = to_world(lx, bh * 0.5);
+            let bg = if *pressed {
+                [0.40, 0.80, 1.0, 0.85 * alpha]
+            } else {
+                [0.10, 0.12, 0.16, 0.72 * alpha]
+            };
+            let fg = if *pressed {
+                [0.05, 0.07, 0.10, alpha]
+            } else {
+                [1.0, 1.0, 1.0, 0.92 * alpha]
+            };
+            normal.push(SpriteInstance {
+                pos: c_pos.to_array(),
+                size: [bw * sx.abs(), bh * sy.abs()],
+                origin: [0.5, 0.5],
+                rotation: rot,
                 uv_rect: [0.0; 4],
                 color: bg,
                 atlas_layer: 0,
@@ -4799,8 +5086,8 @@ impl ReplayRenderer {
                 &self.gpu.queue,
                 normal,
                 label,
-                [cx, cy - bh * 0.18],
-                12.0 * sy,
+                to_world(lx, bh * 0.34).to_array(),
+                12.0 * sy.abs(),
                 0.5,
                 0.5,
                 fg,
@@ -4809,12 +5096,259 @@ impl ReplayRenderer {
                 &self.gpu.queue,
                 normal,
                 &cnt.to_string(),
-                [cx, cy + bh * 0.22],
-                12.0 * sy,
+                to_world(lx, bh * 0.72).to_array(),
+                12.0 * sy.abs(),
                 0.5,
                 0.5,
                 fg,
             );
+        }
+    }
+
+    /// Renders osu!lazer `FlowKeyCounterDisplay` (scrolling key-press bars, matching `FlowKeyCounterDisplay.cs` & `FlowKeyCounter.cs`).
+    #[allow(clippy::too_many_arguments)]
+    fn push_flow_key_counter(
+        &mut self,
+        normal: &mut Vec<SpriteInstance>,
+        anchor_pos: Vec2,
+        origin: [f32; 2],
+        rot: f32,
+        sx: f32,
+        sy: f32,
+        comp: &SerialisedDrawableInfo,
+        time_ms: f64,
+        clock_rate: f64,
+        sim: &SimulationResult,
+        alpha: f32,
+    ) {
+        let show_labels = comp
+            .settings
+            .get("show_trigger_name")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let flow_duration = comp
+            .settings
+            .get("flow_duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(500.0)
+            .clamp(100.0, 10_000.0);
+        let accent = comp
+            .settings
+            .get("accent_colour")
+            .and_then(|v| v.as_str())
+            .map(|s| parse_hex_rgba(s, alpha))
+            .unwrap_or([1.0, 1.0, 1.0, alpha]);
+
+        // Matches FlowKeyCounterDisplay.cs + ArgonKeyCounter.WIDTH = 52.5, spacing = 2.0
+        let col_w = 52.5_f32;
+        let spacing = 2.0_f32;
+        let total_w = col_w * 4.0 + spacing * 3.0;
+        let total_h = comp.height.unwrap_or(200.0).max(20.0);
+        let bottom_pad = if show_labels { 14.0_f32 } else { 0.0_f32 };
+        let flow_h = (total_h - bottom_pad).max(10.0);
+        let total_sz = Vec2::new(total_w, total_h);
+        let to_world = |lx: f32, ly: f32| hud_local_to_world(anchor_pos, origin, total_sz, sx, sy, rot, lx, ly);
+
+        let window_start = time_ms - flow_duration * clock_rate;
+        let start_idx = sim.frames.partition_point(|f| f.time < window_start).saturating_sub(1);
+        let end_idx = sim.frames.partition_point(|f| f.time <= time_ms);
+
+        let labels = ["K1", "K2", "M1", "M2"];
+        let (_, cur_btns) = interpolate_cursor_pf(&sim.frames, time_ms);
+        let btn_states = [
+            cur_btns.k1_pressed(),
+            cur_btns.k2_pressed(),
+            cur_btns.m1_pressed(),
+            cur_btns.m2_pressed(),
+        ];
+
+        for (col_idx, label) in labels.iter().enumerate() {
+            let mut intervals: Vec<(f64, f64, bool)> = Vec::new();
+            let mut active_start: Option<f64> = None;
+            for f in &sim.frames[start_idx..end_idx] {
+                let down = match col_idx {
+                    0 => f.buttons.k1_pressed(),
+                    1 => f.buttons.k2_pressed(),
+                    2 => f.buttons.m1_pressed(),
+                    _ => f.buttons.m2_pressed(),
+                };
+                match (active_start, down) {
+                    (None, true) => active_start = Some(f.time.max(window_start)),
+                    (Some(st), false) => {
+                        if f.time > window_start {
+                            intervals.push((st, f.time, false));
+                        }
+                        active_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(st) = active_start {
+                intervals.push((st, time_ms, true));
+            }
+
+            let col_cx = col_idx as f32 * (col_w + spacing) + col_w * 0.5;
+            let fade_zone = 60.0_f32.min(flow_h);
+
+            for (st, en, held) in intervals {
+                let head_age_real = ((time_ms - st) / clock_rate).clamp(0.0, flow_duration);
+                let tail_age_real = if held {
+                    0.0
+                } else {
+                    ((time_ms - en) / clock_rate).clamp(0.0, flow_duration)
+                };
+                if head_age_real <= tail_age_real + 0.5 {
+                    continue;
+                }
+                let y_top = flow_h * (1.0 - (head_age_real / flow_duration) as f32);
+                let y_bot = flow_h * (1.0 - (tail_age_real / flow_duration) as f32);
+                let release_fade = if held { 1.0 } else { 0.82 };
+
+                // Split top 60px fade zone into smooth vertical bands matching FlowKeyCounter.cs gradient mask
+                if y_top < fade_zone {
+                    let solid_top = fade_zone.min(y_bot);
+                    if y_bot > solid_top + 0.5 {
+                        let sh = y_bot - solid_top;
+                        let center = to_world(col_cx, solid_top + sh * 0.5);
+                        normal.push(SpriteInstance {
+                            pos: center.to_array(),
+                            size: [col_w * sx.abs(), sh * sy.abs()],
+                            origin: [0.5, 0.5],
+                            rotation: rot,
+                            uv_rect: [0.0; 4],
+                            color: [accent[0], accent[1], accent[2], accent[3] * release_fade],
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                    let fade_end = solid_top;
+                    if fade_end > y_top + 0.5 {
+                        let steps = 6usize;
+                        let step_h = (fade_end - y_top) / steps as f32;
+                        for s_i in 0..steps {
+                            let sy0 = y_top + s_i as f32 * step_h;
+                            let sy_mid = sy0 + step_h * 0.5;
+                            let grad_a = (sy_mid / fade_zone).clamp(0.0, 1.0);
+                            let center = to_world(col_cx, sy_mid);
+                            normal.push(SpriteInstance {
+                                pos: center.to_array(),
+                                size: [col_w * sx.abs(), (step_h + 0.5) * sy.abs()],
+                                origin: [0.5, 0.5],
+                                rotation: rot,
+                                uv_rect: [0.0; 4],
+                                color: [accent[0], accent[1], accent[2], accent[3] * release_fade * grad_a],
+                                atlas_layer: 0,
+                                flags: 1,
+                                extra: [0.0; 4],
+                            });
+                        }
+                    }
+                } else {
+                    let sh = y_bot - y_top;
+                    if sh > 0.5 {
+                        let center = to_world(col_cx, y_top + sh * 0.5);
+                        normal.push(SpriteInstance {
+                            pos: center.to_array(),
+                            size: [col_w * sx.abs(), sh * sy.abs()],
+                            origin: [0.5, 0.5],
+                            rotation: rot,
+                            uv_rect: [0.0; 4],
+                            color: [accent[0], accent[1], accent[2], accent[3] * release_fade],
+                            atlas_layer: 0,
+                            flags: 1,
+                            extra: [0.0; 4],
+                        });
+                    }
+                }
+            }
+
+            if show_labels {
+                let lbl_pos = to_world(col_cx, total_h - 7.0);
+                let lbl_col = if btn_states[col_idx] {
+                    [1.0, 1.0, 1.0, alpha]
+                } else {
+                    [0.65, 0.85, 1.0, 0.9 * alpha]
+                };
+                self.gpu.atlas.push_text_instances(
+                    &self.gpu.queue,
+                    normal,
+                    label,
+                    lbl_pos.to_array(),
+                    14.0 * sy.abs(),
+                    0.5,
+                    0.5,
+                    lbl_col,
+                );
+            }
+        }
+    }
+
+    /// Renders osu!lazer `ColourHitErrorMeter` (vertical column of recent judgement shapes, matching `ColourHitErrorMeter.cs`).
+    #[allow(clippy::too_many_arguments)]
+    fn push_colour_hit_error_meter(
+        &self,
+        normal: &mut Vec<SpriteInstance>,
+        anchor_pos: Vec2,
+        origin: [f32; 2],
+        rot: f32,
+        sx: f32,
+        sy: f32,
+        comp: &SerialisedDrawableInfo,
+        sim: &SimulationResult,
+        time_ms: f64,
+        alpha: f32,
+    ) {
+        let count = comp
+            .settings
+            .get("judgement_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(20)
+            .clamp(1, 50) as usize;
+        let spacing = comp
+            .settings
+            .get("judgement_spacing")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.0)
+            .clamp(0.0, 10.0) as f32;
+        let shape_style = comp
+            .settings
+            .get("judgement_shape")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let shape_flag = if shape_style == 1 { 1 } else { 3 }; // 0=Circle, 1=Square
+
+        let sz = 8.0_f32;
+        let total_h = count as f32 * (sz + spacing) - spacing;
+        let native_sz = Vec2::new(sz, total_h);
+
+        let end_idx = sim.judgement_events.partition_point(|e| e.time <= time_ms);
+        let mut drawn = 0usize;
+        for jev in sim.judgement_events[..end_idx].iter().rev() {
+            let col = match jev.kind {
+                JudgementKind::Great => [0.20, 0.74, 1.0, alpha],
+                JudgementKind::Ok => [0.35, 0.89, 0.45, alpha],
+                JudgementKind::Meh => [0.85, 0.68, 0.25, alpha],
+                JudgementKind::Miss => [0.95, 0.25, 0.25, alpha],
+                _ => continue,
+            };
+            let ly = drawn as f32 * (sz + spacing) + sz * 0.5;
+            let p = hud_local_to_world(anchor_pos, origin, native_sz, sx, sy, rot, sz * 0.5, ly);
+            normal.push(SpriteInstance {
+                pos: p.to_array(),
+                size: [sz * sx.abs(), sz * sy.abs()],
+                origin: [0.5, 0.5],
+                rotation: rot,
+                uv_rect: [0.0; 4],
+                color: col,
+                atlas_layer: 0,
+                flags: shape_flag,
+                extra: [0.0; 4],
+            });
+            drawn += 1;
+            if drawn >= count {
+                break;
+            }
         }
     }
 
@@ -5434,6 +5968,69 @@ fn comp_anchor_px(comp: &SerialisedDrawableInfo, v_w: f32, v_scale: f32) -> Vec2
         (ax * v_w + comp.position.x) * v_scale,
         (ay * VIRTUAL_HEIGHT + comp.position.y) * v_scale,
     )
+}
+
+fn rotated_vec2(v: Vec2, rot: f32) -> Vec2 {
+    if rot.abs() < 1e-6 {
+        return v;
+    }
+    let (s, c) = rot.sin_cos();
+    Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+/// osu-framework Drawable transform: T(anchor_pos) * R(rot) * S(sx, sy) * T(-origin * native_size)
+fn hud_local_to_world(
+    anchor_pos: Vec2,
+    origin: [f32; 2],
+    native_size: Vec2,
+    sx: f32,
+    sy: f32,
+    rot: f32,
+    lx: f32,
+    ly: f32,
+) -> Vec2 {
+    let dx = (lx - origin[0] * native_size.x) * sx;
+    let dy = (ly - origin[1] * native_size.y) * sy;
+    anchor_pos + rotated_vec2(Vec2::new(dx, dy), rot)
+}
+
+fn rotated_box_bottom_y(
+    anchor_pos: Vec2,
+    origin: [f32; 2],
+    native_size: Vec2,
+    sx: f32,
+    sy: f32,
+    rot: f32,
+) -> f32 {
+    let corners = [
+        (0.0, 0.0),
+        (native_size.x, 0.0),
+        (0.0, native_size.y),
+        (native_size.x, native_size.y),
+    ];
+    corners
+        .into_iter()
+        .map(|(lx, ly)| hud_local_to_world(anchor_pos, origin, native_size, sx, sy, rot, lx, ly).y)
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+fn active_bpm_at(beatmap: &ProcessedBeatmap, time_ms: f64) -> f64 {
+    let mut active: Option<f64> = None;
+    let mut first: Option<f64> = None;
+    for tp in &beatmap.timing_points {
+        if tp.beat_len > 0.0 {
+            let bpm = 60_000.0 / tp.beat_len;
+            if first.is_none() {
+                first = Some(bpm);
+            }
+            if tp.time <= time_ms {
+                active = Some(bpm);
+            } else {
+                break;
+            }
+        }
+    }
+    active.or(first).unwrap_or(120.0)
 }
 
 fn fmt_attr_num(v: f64) -> String {

@@ -489,6 +489,14 @@ mod tests {
         assert_eq!(beats[4], (750.0, NightcoreBeatKind::Hat));
         assert_eq!(beats[5], (1000.0, NightcoreBeatKind::Kick));
 
+        // omit_first_bar_line suppresses Finish on beat 0 without shifting Kick off-beat!
+        let mut bm_omit = bm.clone();
+        bm_omit.timing_points[0].omit_first_bar_line = true;
+        let beats_omit = collect_nightcore_beats(&bm_omit, 2000.0);
+        assert_eq!(beats_omit[0], (0.0, NightcoreBeatKind::Kick));
+        assert_eq!(beats_omit[1], (250.0, NightcoreBeatKind::Hat));
+        assert_eq!(beats_omit[2], (500.0, NightcoreBeatKind::Clap));
+
         // 44.1 kHz input file with Nightcore 1.5x MUST produce ~1.333s (64,000 stereo frames), NOT 1.225s
         let tmp = tempfile::tempdir().unwrap();
         let wav_path = tmp.path().join("tone_44100.wav");

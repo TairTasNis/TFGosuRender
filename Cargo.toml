@@ -2,12 +2,12 @@
 resolver = "2"
 members = [
     "crates/osu-renderer-core",
-    "crates/tfgosu-cli",
-    "src-tauri",
+    "crates/tfgosu-tui",
 ]
+default-members = ["crates/tfgosu-tui"]
 
 [workspace.package]
-version = "26.11.4"
+version = "26.12.16"
 edition = "2024"
 authors = ["TFGosu"]
 

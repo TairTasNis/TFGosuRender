@@ -1,6 +1,6 @@
-use crate::beatmap::{ManiaObjectKind, OsuObjectKind, ProcessedBeatmap};
+use crate::beatmap::{OsuObjectKind, ProcessedBeatmap};
 use crate::replay::ParsedMods;
-use crate::simulation::{ManiaObjectOutcome, ObjectOutcome, SimulationResult};
+use crate::simulation::{ObjectOutcome, SimulationResult};
 use crate::skin::SkinPackage;
 use anyhow::{Context, Result};
 use rosu_map::section::hit_objects::hit_samples::{HitSampleInfo, HitSampleInfoName, SampleBank};
@@ -342,13 +342,12 @@ pub fn collect_nightcore_beats(beatmap: &ProcessedBeatmap, end_map_ms: f64) -> V
             beat_len *= 2.0;
         }
 
-        let omit = if tp.omit_first_bar_line { 1 } else { 0 };
         let start_beat_idx =
-            ((sec_start - tp.time) / beat_len) as i32 - omit - if sec_start < tp.time { 1 } else { 0 };
+            ((sec_start - tp.time) / beat_len) as i32 - if sec_start < tp.time { 1 } else { 0 };
 
         let mut beat_idx = start_beat_idx;
         loop {
-            let map_t = tp.time + (beat_idx + omit) as f64 * beat_len;
+            let map_t = tp.time + beat_idx as f64 * beat_len;
             if map_t >= sec_end {
                 break;
             }
@@ -544,7 +543,7 @@ pub fn mix_replay_audio_to_wav(
         }
     }
 
-    // 3. Slider slide loops & Mania hold sliding loops
+    // 3. Slider slide loops & Spinner spin loops
     for (idx, outcome) in sim.object_outcomes.iter().enumerate() {
         if let ObjectOutcome::Slider(so) = outcome {
             if let OsuObjectKind::Slider(ref sl) = beatmap.objects[idx].kind {
@@ -562,42 +561,6 @@ pub fn mix_replay_audio_to_wav(
                                     let si = (fi - f0) % pcm_frames;
                                     mix[fi * 2] += pcm[si * 2] * vol;
                                     mix[fi * 2 + 1] += pcm[si * 2 + 1] * vol;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(ref mania) = beatmap.mania {
-        for (idx, outcome) in sim.mania_outcomes.iter().enumerate() {
-            if let ManiaObjectOutcome::Hold(ho) = outcome {
-                if let Some(obj) = mania.objects.get(idx) {
-                    if let ManiaObjectKind::Hold {
-                        ref sliding_samples,
-                        play_sliding_samples: true,
-                        ..
-                    } = obj.kind
-                    {
-                        for slide_s in sliding_samples {
-                            if let Some(pcm) = cache.resolve_hit_sample(slide_s) {
-                                let pcm_frames = pcm.len() / 2;
-                                if pcm_frames > 0 {
-                                    let vol = (slide_s.volume as f32 / 100.0).clamp(0.1, 1.0)
-                                        * opts.hitsound_volume
-                                        * 0.45;
-                                    for &(s_ms, e_ms) in &ho.holding_intervals {
-                                        let Some(f0) = map_to_vid_frame(s_ms) else { continue };
-                                        let f1 = map_to_vid_frame(e_ms)
-                                            .unwrap_or(total_frames)
-                                            .min(total_frames);
-                                        for fi in f0..f1 {
-                                            let si = (fi - f0) % pcm_frames;
-                                            mix[fi * 2] += pcm[si * 2] * vol;
-                                            mix[fi * 2 + 1] += pcm[si * 2 + 1] * vol;
-                                        }
-                                    }
                                 }
                             }
                         }

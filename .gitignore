@@ -29,7 +29,7 @@ app_config.json
 *.osr
 *.osz
 *.osk
+!crates/tfgosu-tui/assets/classic.osk
 /target/test_renders/
 preview_*.png
 cli_preview*.png
-!crates/osu-renderer-core/assets/default_legacy_skin.osk

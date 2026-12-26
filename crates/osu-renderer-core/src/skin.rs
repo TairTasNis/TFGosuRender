@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use image::GenericImageView;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
@@ -116,7 +116,7 @@ fn normalize_prefix(p: &str) -> String {
 pub fn parse_skin_ini(text: &str) -> SkinIniConfig {
     let mut cfg = SkinIniConfig::default();
     let mut section = String::new();
-    let mut parsed_combos: Vec<(usize, [u8; 4])> = Vec::new();
+    let mut parsed_combos: BTreeMap<usize, [u8; 4]> = BTreeMap::new();
     let mut has_combo_prefix = false;
 
     for raw_line in text.trim_start_matches('\u{feff}').lines() {
@@ -216,10 +216,11 @@ pub fn parse_skin_ini(text: &str) -> SkinIniConfig {
             "colours" | "colors" => {
                 let kl = key.to_ascii_lowercase();
                 if let Some(idx_str) = kl.strip_prefix("combo") {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        if let Some(rgba) = parse_rgba(val) {
-                            parsed_combos.push((idx, rgba));
-                        }
+                    if let Ok(idx) = idx_str.parse::<usize>()
+                        && (1..=8).contains(&idx)
+                        && let Some(rgba) = parse_rgba(val)
+                    {
+                        parsed_combos.insert(idx, rgba);
                     }
                 } else if kl == "sliderborder" {
                     if let Some(rgba) = parse_rgba(val) {
@@ -270,8 +271,7 @@ pub fn parse_skin_ini(text: &str) -> SkinIniConfig {
     }
 
     if !parsed_combos.is_empty() {
-        parsed_combos.sort_by_key(|(idx, _)| *idx);
-        cfg.combo_colours = parsed_combos.into_iter().map(|(_, c)| c).collect();
+        cfg.combo_colours = parsed_combos.into_values().collect();
     }
     if !has_combo_prefix {
         cfg.combo_prefix = cfg.score_prefix.clone();
@@ -468,6 +468,27 @@ impl SkinPackage {
                 let mut buf = Vec::with_capacity(f.size() as usize);
                 f.read_to_end(&mut buf)?;
                 files.insert(key, buf);
+            }
+            // Strip a single wrapping folder if the .osk nests skin.ini inside one top-level dir.
+            if !files.contains_key("skin.ini") {
+                let mut root_dirs: Vec<String> = files
+                    .keys()
+                    .filter_map(|k| k.strip_suffix("/skin.ini").filter(|d| !d.contains('/')))
+                    .map(|d| format!("{d}/"))
+                    .collect();
+                root_dirs.sort();
+                root_dirs.dedup();
+                if root_dirs.len() == 1 {
+                    let prefix = &root_dirs[0];
+                    if files.keys().all(|k| k.starts_with(prefix)) {
+                        files = files
+                            .into_iter()
+                            .filter_map(|(k, v)| {
+                                k.strip_prefix(prefix).map(|rest| (rest.to_string(), v))
+                            })
+                            .collect();
+                    }
+                }
             }
         } else {
             bail!("Skin path does not exist: {}", path.display());

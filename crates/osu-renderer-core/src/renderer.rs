@@ -79,7 +79,7 @@ impl Default for RenderConfig {
             cursor_size: 1.0,
             snaking_sliders: true,
             hit_lighting: true,
-            ignore_beatmap_combo_colours: false,
+            ignore_beatmap_combo_colours: true,
             ignore_beatmap_hitsounds: false,
             music_volume: 0.65,
             hitsound_volume: 0.85,
@@ -1327,6 +1327,7 @@ pub struct ReplayRenderer {
     assets: SkinGpuAssets,
     beatmap_dir: PathBuf,
     combo_colours: Vec<[u8; 4]>,
+    using_beatmap_combo_colours: bool,
     slider_meshes: HashMap<usize, Vec<SliderVertex>>,
     object_visibility: VisibilityWindow,
     follow_point_visibility: VisibilityWindow,
@@ -1350,12 +1351,13 @@ impl ReplayRenderer {
         let bg_path = resolve_asset_path(beatmap_dir, &beatmap.background_file);
         let assets = SkinGpuAssets::load(&mut gpu, skin, bg_path.as_deref());
 
-        let combo_colours =
-            if !cfg.ignore_beatmap_combo_colours && !beatmap.custom_combo_colors.is_empty() {
-                beatmap.custom_combo_colors.clone()
-            } else {
-                skin.ini.combo_colours.clone()
-            };
+        let using_beatmap_combo_colours =
+            !cfg.ignore_beatmap_combo_colours && !beatmap.custom_combo_colors.is_empty();
+        let combo_colours = if using_beatmap_combo_colours {
+            beatmap.custom_combo_colors.clone()
+        } else {
+            skin.ini.combo_colours.clone()
+        };
 
         let mut slider_meshes = HashMap::new();
         for (i, obj) in beatmap.objects.iter().enumerate() {
@@ -1379,6 +1381,7 @@ impl ReplayRenderer {
             assets,
             beatmap_dir: beatmap_dir.to_path_buf(),
             combo_colours,
+            using_beatmap_combo_colours,
             slider_meshes,
             object_visibility: VisibilityWindow::new(
                 beatmap
@@ -1925,7 +1928,12 @@ impl ReplayRenderer {
                 }
 
                 let is_first_hd = replay.mods.hidden && Some(idx) == self.first_non_spinner_idx;
-                let combo_col = rgba_to_f32(self.combo_colour(obj.combo_index_with_offsets), 1.0);
+                let colour_idx = if self.using_beatmap_combo_colours {
+                    obj.combo_index_with_offsets
+                } else {
+                    obj.combo_index
+                };
+                let combo_col = rgba_to_f32(self.combo_colour(colour_idx), 1.0);
 
                 match &obj.kind {
                     OsuObjectKind::Spinner(spn) => {

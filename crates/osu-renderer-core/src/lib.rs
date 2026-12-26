@@ -657,4 +657,25 @@ mod tests {
         let [r, g, _] = sample_render(1500.0);
         assert!(g > 180 && r < 50, "Expected green video under DT, got ({r}, {g})");
     }
+
+    #[test]
+    fn test_skin_combo_colours_parsing_and_default_ignore_beatmap() {
+        use super::renderer::RenderConfig;
+        use super::skin::parse_skin_ini;
+
+        assert!(RenderConfig::default().ignore_beatmap_combo_colours);
+
+        let ini = parse_skin_ini(
+            "[Colours]\n\
+             Combo2: 194,161,255\n\
+             Combo1: 10,20,30\n\
+             Combo1: 253,161,255 // override\n\
+             Combo0: 1,2,3\n\
+             Combo9: 4,5,6\n",
+        );
+        assert_eq!(
+            ini.combo_colours,
+            vec![[253, 161, 255, 255], [194, 161, 255, 255]]
+        );
+    }
 }

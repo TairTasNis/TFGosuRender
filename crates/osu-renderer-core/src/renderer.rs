@@ -53,6 +53,8 @@ pub struct RenderConfig {
     pub cursor_size: f32,
     pub snaking_sliders: bool,
     pub hit_lighting: bool,
+    #[serde(default = "default_true")]
+    pub hit_animations: bool,
     pub ignore_beatmap_combo_colours: bool,
     pub ignore_beatmap_hitsounds: bool,
     pub music_volume: f32,
@@ -79,6 +81,7 @@ impl Default for RenderConfig {
             cursor_size: 1.0,
             snaking_sliders: true,
             hit_lighting: true,
+            hit_animations: true,
             ignore_beatmap_combo_colours: true,
             ignore_beatmap_hitsounds: false,
             music_volume: 0.65,
@@ -2002,12 +2005,20 @@ impl ReplayRenderer {
                             if time_ms >= hit_t {
                                 let dt = (time_ms - hit_t) as f32;
                                 if is_hit {
-                                    let p = (dt / 240.0).clamp(0.0, 1.0);
-                                    alpha *= 1.0 - p;
-                                    piece_scale *= 1.0 + 0.4 * ease_out_quad(p);
-                                    if skin.ini.version > 1.0 {
-                                        num_alpha *= 1.0 - (dt / 60.0).clamp(0.0, 1.0);
+                                    if cfg.hit_animations {
+                                        let p = (dt / 240.0).clamp(0.0, 1.0);
+                                        alpha *= 1.0 - p;
+                                        piece_scale *= 1.0 + 0.4 * ease_out_quad(p);
+                                        if skin.ini.version > 1.0 {
+                                            num_alpha *= 1.0 - (dt / 60.0).clamp(0.0, 1.0);
+                                        } else {
+                                            num_alpha = alpha;
+                                        }
                                     } else {
+                                        // Matches osu!lazer DrawableHitCircle.cs (OsuRulesetSetting.HitAnimations = false):
+                                        // fast 60ms Easing.Out fade-out with no expansion animation.
+                                        let p = (dt / 60.0).clamp(0.0, 1.0);
+                                        alpha *= 1.0 - ease_out_quad(p);
                                         num_alpha = alpha;
                                     }
                                 } else {
@@ -2085,7 +2096,15 @@ impl ReplayRenderer {
                                 }
                             }
                             if time_ms >= obj.end_time {
-                                body_alpha *= (1.0 - (time_ms - obj.end_time) / 240.0).clamp(0.0, 1.0) as f32;
+                                let dt = (time_ms - obj.end_time) as f32;
+                                if cfg.hit_animations {
+                                    body_alpha *= (1.0 - dt / 240.0).clamp(0.0, 1.0);
+                                } else if so.head_kind.is_hit() || so.tail_hit {
+                                    // Matches osu!lazer DrawableSlider.cs: Body.FadeOut(40)
+                                    body_alpha *= (1.0 - dt / 40.0).clamp(0.0, 1.0);
+                                } else {
+                                    body_alpha *= (1.0 - dt / 100.0).clamp(0.0, 1.0);
+                                }
                             }
                             body_alpha *= gameplay_alpha;
 
@@ -2142,10 +2161,15 @@ impl ReplayRenderer {
                                             }
                                         }
                                         if time_ms >= tk.start_time {
-                                            let p = ((time_ms - tk.start_time) / 150.0).clamp(0.0, 1.0) as f32;
-                                            a *= 1.0 - ease_out_quint(p);
-                                            if was_hit {
-                                                sc *= 1.0 + 0.5 * ease_out_quad(p);
+                                            if was_hit && !cfg.hit_animations {
+                                                let p = ((time_ms - tk.start_time) / 60.0).clamp(0.0, 1.0) as f32;
+                                                a *= 1.0 - ease_out_quad(p);
+                                            } else {
+                                                let p = ((time_ms - tk.start_time) / 150.0).clamp(0.0, 1.0) as f32;
+                                                a *= 1.0 - ease_out_quint(p);
+                                                if was_hit {
+                                                    sc *= 1.0 + 0.5 * ease_out_quad(p);
+                                                }
                                             }
                                         }
                                         if a > 0.005 {
@@ -2179,7 +2203,14 @@ impl ReplayRenderer {
                                         ea *= (1.0 - (time_ms - head_hd_start) / head_hd_dur).clamp(0.0, 1.0) as f32;
                                     }
                                     if time_ms >= obj.end_time {
-                                        ea *= (1.0 - (time_ms - obj.end_time) / 100.0).clamp(0.0, 1.0) as f32;
+                                        let dt = (time_ms - obj.end_time) as f32;
+                                        if !cfg.hit_animations && so.tail_hit {
+                                            // Matches osu!lazer DrawableSliderTail.cs: FadeOut(60, Easing.Out)
+                                            let p = (dt / 60.0).clamp(0.0, 1.0);
+                                            ea *= 1.0 - ease_out_quad(p);
+                                        } else {
+                                            ea *= (1.0 - dt / 100.0).clamp(0.0, 1.0);
+                                        }
                                     }
                                     ea *= gameplay_alpha;
                                     if ea > 0.005 {
@@ -2240,7 +2271,8 @@ impl ReplayRenderer {
                                             cp_a *= (1.0 - (time_ms - head_hd_start) / head_hd_dur).clamp(0.0, 1.0) as f32;
                                         }
                                         if time_ms >= rp.start_time {
-                                            let p = ((time_ms - rp.start_time) / anim_dur.max(1.0)).clamp(0.0, 1.0) as f32;
+                                            let dur = if cfg.hit_animations { anim_dur.max(1.0) } else { 60.0 };
+                                            let p = ((time_ms - rp.start_time) / dur).clamp(0.0, 1.0) as f32;
                                             cp_a *= 1.0 - ease_out_quad(p);
                                         }
                                         cp_a *= gameplay_alpha;
@@ -2279,9 +2311,14 @@ impl ReplayRenderer {
                                         let mut sc = obj.scale;
                                         let mut rot_add = 0.0_f32;
                                         if time_ms >= rp.start_time {
-                                            let p = ((time_ms - rp.start_time) / anim_dur.max(1.0)).clamp(0.0, 1.0) as f32;
-                                            ra *= 1.0 - ease_out_quad(p);
-                                            sc *= 1.0 + 0.4 * ease_out_quad(p);
+                                            if cfg.hit_animations {
+                                                let p = ((time_ms - rp.start_time) / anim_dur.max(1.0)).clamp(0.0, 1.0) as f32;
+                                                ra *= 1.0 - ease_out_quad(p);
+                                                sc *= 1.0 + 0.4 * ease_out_quad(p);
+                                            } else {
+                                                let p = ((time_ms - rp.start_time) / 60.0).clamp(0.0, 1.0) as f32;
+                                                ra *= 1.0 - ease_out_quad(p);
+                                            }
                                         } else {
                                             let loop_t = ((time_ms - appear_t) % 300.0) / 300.0;
                                             if skin.ini.version <= 1.0 {
@@ -2332,12 +2369,19 @@ impl ReplayRenderer {
                                 if time_ms >= hit_t {
                                     let dt = (time_ms - hit_t) as f32;
                                     if is_hit {
-                                        let p = (dt / 240.0).clamp(0.0, 1.0);
-                                        ha *= 1.0 - p;
-                                        piece_sc *= 1.0 + 0.4 * ease_out_quad(p);
-                                        if skin.ini.version > 1.0 {
-                                            num_a *= 1.0 - (dt / 60.0).clamp(0.0, 1.0);
+                                        if cfg.hit_animations {
+                                            let p = (dt / 240.0).clamp(0.0, 1.0);
+                                            ha *= 1.0 - p;
+                                            piece_sc *= 1.0 + 0.4 * ease_out_quad(p);
+                                            if skin.ini.version > 1.0 {
+                                                num_a *= 1.0 - (dt / 60.0).clamp(0.0, 1.0);
+                                            } else {
+                                                num_a = ha;
+                                            }
                                         } else {
+                                            // Matches osu!lazer DrawableSliderHead / DrawableHitCircle (HitAnimations = false)
+                                            let p = (dt / 60.0).clamp(0.0, 1.0);
+                                            ha *= 1.0 - ease_out_quad(p);
                                             num_a = ha;
                                         }
                                     } else {
@@ -2520,9 +2564,19 @@ impl ReplayRenderer {
                                 } else if let Some(ref fc_seq) = self.assets.sliderfollowcircle {
                                     // Follow circle fade-out after slider end
                                     if so.tail_hit {
-                                        let p = ((time_ms - obj.end_time) / 200.0).clamp(0.0, 1.0) as f32;
-                                        let s = (2.0 - 0.4 * ease_out_quad(p)) * 0.5 * obj.scale * pf_scale_px;
-                                        let a = (1.0 - ease_in_quad(p)) * gameplay_alpha;
+                                        let (s, a) = if cfg.hit_animations {
+                                            let p = ((time_ms - obj.end_time) / 200.0).clamp(0.0, 1.0) as f32;
+                                            (
+                                                (2.0 - 0.4 * ease_out_quad(p)) * 0.5 * obj.scale * pf_scale_px,
+                                                (1.0 - ease_in_quad(p)) * gameplay_alpha,
+                                            )
+                                        } else {
+                                            let p = ((time_ms - obj.end_time) / 40.0).clamp(0.0, 1.0) as f32;
+                                            (
+                                                obj.scale * pf_scale_px,
+                                                (1.0 - ease_out_quad(p)) * gameplay_alpha,
+                                            )
+                                        };
                                         let reg = fc_seq.frame_at(time_ms - obj.start_time, true);
                                         if a > 0.005 {
                                             normal_fg.push(SpriteInstance {

@@ -732,4 +732,16 @@ mod tests {
         let empty_comps = parse_main_hud_components(explicit_empty_osu, false).expect("should parse empty sections");
         assert!(empty_comps.is_empty());
     }
+
+    #[test]
+    fn test_hit_animations_toggle_default_and_serde() {
+        use super::renderer::RenderConfig;
+
+        assert!(RenderConfig::default().hit_animations);
+        // Backwards-compatible deserialization when hit_animations is absent in older app_config.json
+        let mut json_val = serde_json::to_value(RenderConfig::default()).unwrap();
+        json_val.as_object_mut().unwrap().remove("hit_animations");
+        let parsed: RenderConfig = serde_json::from_value(json_val).unwrap();
+        assert!(parsed.hit_animations);
+    }
 }

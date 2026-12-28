@@ -407,6 +407,13 @@ pub struct RenderSettingsArgs {
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "hit_lighting")]
     pub no_hit_lighting: bool,
 
+    /// Включить анимации попадания по нотам и слайдерам
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_hit_animations")]
+    pub hit_animations: bool,
+    /// Отключить анимации попадания (ноты и слайдеры пропадают почти моментально)
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "hit_animations")]
+    pub no_hit_animations: bool,
+
     /// Использовать только цвета комбо скина
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_ignore_beatmap_colors")]
     pub ignore_beatmap_colors: bool,
@@ -504,6 +511,11 @@ impl RenderSettingsArgs {
         );
         cfg.hit_lighting =
             resolve_bool(self.hit_lighting, self.no_hit_lighting, cfg.hit_lighting);
+        cfg.hit_animations = resolve_bool(
+            self.hit_animations,
+            self.no_hit_animations,
+            cfg.hit_animations,
+        );
         cfg.ignore_beatmap_combo_colours = resolve_bool(
             self.ignore_beatmap_colors,
             self.no_ignore_beatmap_colors,

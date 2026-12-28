@@ -814,6 +814,7 @@ mod tests {
             "--no-pp",
             "--no-video",
             "--no-slider-break-cross",
+            "--no-hit-animations",
             "--ignore-beatmap-colors",
             "--output",
             "out.mp4",
@@ -832,6 +833,7 @@ mod tests {
                 assert!(!cfg.show_pp_counter);
                 assert!(!cfg.show_beatmap_video);
                 assert!(!cfg.show_slider_break_cross);
+                assert!(!cfg.hit_animations);
                 assert!(cfg.ignore_beatmap_combo_colours);
                 assert!(cfg.show_hit_error_meter);
             }

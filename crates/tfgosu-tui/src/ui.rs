@@ -45,7 +45,7 @@ const BG: Color = Color::Rgb(18, 20, 31);
 const DIM: Color = Color::Rgb(159, 166, 192);
 const TEXT: Color = Color::Rgb(237, 237, 248);
 
-const SETTINGS_COUNT: usize = 26;
+const SETTINGS_COUNT: usize = 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingField {
@@ -539,11 +539,12 @@ impl App {
             19 => self.cfg.render.show_beatmap_video = !self.cfg.render.show_beatmap_video,
             20 => self.cfg.render.snaking_sliders = !self.cfg.render.snaking_sliders,
             21 => self.cfg.render.hit_lighting = !self.cfg.render.hit_lighting,
-            22 => {
+            22 => self.cfg.render.hit_animations = !self.cfg.render.hit_animations,
+            23 => {
                 self.cfg.render.ignore_beatmap_combo_colours =
                     !self.cfg.render.ignore_beatmap_combo_colours
             }
-            23 => {
+            24 => {
                 self.cfg.render.ignore_beatmap_hitsounds = !self.cfg.render.ignore_beatmap_hitsounds
             }
             _ => return,
@@ -670,8 +671,8 @@ impl App {
             Page::Settings => match self.index {
                 4 => self.go(Page::SettingInput(SettingField::Resolution), 0),
                 5 => self.go(Page::SettingInput(SettingField::Fps), 0),
-                24 => self.go(Page::SettingInput(SettingField::OutputDir), 0),
-                25 => {
+                25 => self.go(Page::SettingInput(SettingField::OutputDir), 0),
+                26 => {
                     self.cfg.render = RenderConfig::default();
                     self.cfg.mods.clear();
                     self.persist_settings();
@@ -706,7 +707,7 @@ impl App {
                             let path = PathBuf::from(&val);
                             self.cfg.output = std::path::absolute(&path).unwrap_or(path);
                             self.persist_settings();
-                            self.go(Page::Settings, 24);
+                            self.go(Page::Settings, 25);
                         }
                     }
                 }
@@ -950,6 +951,11 @@ impl App {
             ),
             format!("{:<34} {}", "Snaking-слайдеры", flag(rc.snaking_sliders)),
             format!("{:<34} {}", "Hit Lighting (свечение)", flag(rc.hit_lighting)),
+            format!(
+                "{:<34} {}",
+                "Анимация попадания (Hit Anim)",
+                flag(rc.hit_animations)
+            ),
             format!(
                 "{:<34} {}",
                 "Только цвета комбо скина",
